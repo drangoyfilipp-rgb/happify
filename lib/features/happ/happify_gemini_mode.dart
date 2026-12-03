@@ -27,6 +27,7 @@ import 'package:hiddify/features/proxy/data/proxy_data_providers.dart';
 import 'package:hiddify/features/proxy/overview/proxies_overview_notifier.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
+import 'package:hiddify/hiddifycore/hiddify_core_service_provider.dart';
 import 'package:hiddify/hiddifycore/init_signal.dart';
 import 'package:hiddify/utils/custom_loggers.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -38,8 +39,9 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 //   through the local port: 2 requests) every [HappGeminiWatch.interval], when the network comes
 //   back and when the screen comes on after a while. Blocked twice in a row (positive evidence
 //   only: a timeout counts for nothing) → it moves to the fastest server Gemini works through, each
-//   candidate re-checked through the port right before it is kept. On entering the mode the check
-//   runs at once and one «blocked» is enough (the user asked for it). The failover in this mode
+//   candidate re-checked through the port right before it is kept. Build-111: entering the mode
+//   checks the whole subscription at once and connects to the best server ([happGeminiModeAutoRun]);
+//   turning it off calls that check off at once. The failover in this mode
 //   never moves to a server with a fresh «blocked», prefers the Gemini-OK ones and falls back to
 //   the rest (with a notification) only when none of those is alive.
 // - A server the user picked by hand in the last [HappGeminiWatch.userHold] is left alone; a pick
@@ -385,6 +387,12 @@ class HappGeminiWatchdog with InfraLogger {
       _schedule(watch.interval);
       return;
     }
+    // just checked (the mode's own check on entering, a swipe): nothing new to learn yet
+    final fresh = happGeminiWithin(ref.read(happGeminiCache), profileId, group.selected, DateTime.now(), const Duration(minutes: 3));
+    if (!entering && fresh != null && fresh.verdict == HappGeminiVerdict.ok) {
+      _schedule(watch.interval);
+      return;
+    }
     if (!happGeminiLock(profileId)) {
       _schedule(const Duration(seconds: 30), entering: entering);
       return;
@@ -467,11 +475,11 @@ Future<String?> _switchToBest(
   bool Function()? epoch,
   void Function(String tag)? onPick,
   bool notify = true,
+  List<String>? order,
+  Future<void>? cancel,
 }) async {
-  bool live() =>
-      ref.read(serviceRunningProvider) &&
-      ref.read(activeProfileProvider).valueOrNull?.id == profileId &&
-      (epoch?.call() ?? true);
+  bool connected() => ref.read(serviceRunningProvider) && ref.read(activeProfileProvider).valueOrNull?.id == profileId;
+  bool live() => connected() && (epoch?.call() ?? true);
   final group = ref.read(proxiesOverviewNotifierProvider).valueOrNull;
   if (group == null) return null;
   final options = ref.read(ConfigOptions.singboxConfigOptions);
@@ -480,8 +488,9 @@ Future<String?> _switchToBest(
     for (final p in group.items)
       if (!p.isGroup && p.isVisible) p.tag,
   ];
-  var candidates = happGeminiCandidates(ref.read(happGeminiCache), profileId, tags, DateTime.now(), exclude: {if (from != null) from});
-  if (candidates.isEmpty) {
+  var candidates =
+      order ?? happGeminiCandidates(ref.read(happGeminiCache), profileId, tags, DateTime.now(), exclude: {if (from != null) from});
+  if (candidates.isEmpty && order == null) {
     await happGeminiConnected(ref, profileId, skip: {if (from != null) from}, lock: false);
     if (!live()) return null;
     candidates = happGeminiCandidates(ref.read(happGeminiCache), profileId, tags, DateTime.now(), exclude: {if (from != null) from});
@@ -489,8 +498,21 @@ Future<String?> _switchToBest(
   final repo = ref.read(proxyRepositoryProvider);
   String? kept;
   String? tried;
+  // called off after a candidate was selected to be checked (build-111: the mode turned off): the
+  // server that was in use comes back, nothing is kept
+  Future<String?> calledOff() async {
+    if (tried != null && from != null && connected()) {
+      await happWithDeadline<bool>(
+        () async => (await repo.selectProxy(group.tag, from).run()).isRight(),
+        deadline: happSelectDeadline,
+        fallback: false,
+      );
+    }
+    return null;
+  }
+
   for (final tag in candidates.take(HappGeminiModeConfig.maxTrials)) {
-    if (!live()) return null;
+    if (!live()) return calledOff();
     final ok = await HappSwitchActivity.track(
       () => happWithDeadline<bool>(
         () async => (await repo.selectProxy(group.tag, tag).run()).isRight(),
@@ -504,14 +526,15 @@ Future<String?> _switchToBest(
     for (var i = 0; i < 20 && ref.read(proxiesOverviewNotifierProvider).valueOrNull?.selected != tag; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 150));
     }
-    if (!live()) return null;
+    if (!live()) return calledOff();
     final r = await happGeminiFullCheck(
       port: options.mixedPort,
       secret: happGeminiProxySecret(ref),
       testUrl: options.connectionTestUrl,
       cancelled: () => !live(),
+      cancel: cancel,
     );
-    if (!live()) return null;
+    if (!live()) return calledOff();
     happGeminiStore(ref, profileId, tag, r);
     if (r.verdict == HappGeminiVerdict.ok) {
       kept = tag;
@@ -573,7 +596,8 @@ final _connectingBest = <String>{};
 /// «Подключить лучший для Gemini» on [profile]: connected to it — the fastest server Gemini works
 /// through (checked first when nothing fresh is known); disconnected — the subscription checked
 /// through the test core, then connected straight to its fastest Gemini server.
-Future<void> happGeminiConnectBest(BuildContext context, ProfileEntity profile) async {
+Future<void> happGeminiConnectBest(BuildContext context, ProfileEntity profile, {bool Function()? cancelled}) async {
+  bool off() => cancelled?.call() ?? false;
   final ref = ProviderScope.containerOf(context, listen: false);
   if (!_connectingBest.add(profile.id)) return;
   try {
@@ -612,7 +636,7 @@ Future<void> happGeminiConnectBest(BuildContext context, ProfileEntity profile) 
     }
     // disconnected: the full check through the test core, then a connect to the best one
     final ran = await happGeminiTest(context, profile, quiet: true);
-    if (!ran || !context.mounted) return;
+    if (!ran || !context.mounted || off()) return;
     final serversSub = ref.listen(happServersProvider(profile.id).future, (_, _) {});
     List<HappServer> servers;
     try {
@@ -628,6 +652,7 @@ Future<void> happGeminiConnectBest(BuildContext context, ProfileEntity profile) 
       _snack(context, 'Gemini не работает ни через один сервер', 'Gemini works through no server');
       return;
     }
+    if (off()) return;
     final prefs = ref.read(sharedPreferencesProvider).valueOrNull;
     await prefs?.setString(happLastServerKey(profile.id), pick);
     await prefs?.setString(happifyPickNextKey, '${profile.id}\n$pick');
@@ -642,7 +667,7 @@ Future<void> happGeminiConnectBest(BuildContext context, ProfileEntity profile) 
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
     }
-    if (!ref.read(serviceRunningProvider) && await ref.read(dialogNotifierProvider.notifier).showExperimentalFeatureNotice()) {
+    if (!off() && !ref.read(serviceRunningProvider) && await ref.read(dialogNotifierProvider.notifier).showExperimentalFeatureNotice()) {
       await happWithDeadline<void>(
         () => ref.read(connectionNotifierProvider.notifier).mayConnect(),
         deadline: const Duration(seconds: 10),
@@ -670,11 +695,194 @@ Future<void> happGeminiBestFromShortcut() async {
   await happGeminiConnectBest(context, profile);
 }
 
-/// Turns the Gemini mode on or off. On while connected: the watchdog checks the server in use at
-/// once and moves when Gemini is blocked there.
+/// Turns the Gemini mode on or off (build-111). On: every server of the active subscription is
+/// checked for Gemini at once («проверено X из N»), then the best one is connected to (see
+/// [happGeminiModeAutoRun]). Off: that check, if it runs, is called off at once.
 Future<void> happSetGeminiMode(ProviderContainer ref, bool on) async {
-  if (on) ref.read(happGeminiModeEnteredAt.notifier).state = DateTime.now();
+  final was = ref.read(HappifyPrefs.geminiMode);
+  if (!on) happGeminiModeCancel(ref);
   await ref.read(HappifyPrefs.geminiMode.notifier).update(on);
+  if (on && (!was || ref.read(happGeminiModeChecking) == null)) unawaited(happGeminiModeAutoRun(ref));
+}
+
+/// The Gemini mode's own check: the subscription it runs on now (null: none). The mode switch, the
+/// chip and the card show its progress and «Отменить».
+final happGeminiModeChecking = StateProvider<String?>((ref) => null);
+
+abstract final class _ModeRun {
+  static int gen = 0;
+  static Completer<void>? cancel;
+
+  /// The run checks through the connected tunnel (false: the test core, the VPN off).
+  static bool connected = false;
+}
+
+/// What the mode's check decides from its results: [keep] the server in use (Gemini works there and
+/// its ping is close to the best one's), else the servers to try, fastest first (each is checked
+/// once more through the tunnel before it is kept).
+({bool keep, List<String> order}) happGeminiModeChoice({
+  required Map<String, HappGeminiResult> cache,
+  required String profileId,
+  required List<String> tags,
+  required String? current,
+  required DateTime now,
+}) {
+  final cur = current == null ? null : happGeminiWithin(cache, profileId, current, now, HappGeminiModeConfig.okFor);
+  final others = <({String tag, int ping, int rank})>[];
+  for (final t in tags) {
+    if (t == current) continue;
+    final r = happGeminiWithin(cache, profileId, t, now, HappGeminiModeConfig.okFor);
+    if (r == null || !happGeminiUsable(r.verdict)) continue;
+    others.add((tag: t, ping: r.ping > 0 ? r.ping : 1 << 30, rank: happGeminiRank(r.verdict)));
+  }
+  others.sort((a, b) {
+    final p = a.ping.compareTo(b.ping);
+    return p != 0 ? p : a.rank.compareTo(b.rank);
+  });
+  final order = [for (final o in others) o.tag];
+  if (cur == null || cur.verdict != HappGeminiVerdict.ok) return (keep: false, order: order);
+  final best = others.firstOrNull;
+  if (best == null || best.ping >= 1 << 30 || cur.ping <= 0) return (keep: true, order: order);
+  // within a third and 50 ms of the fastest: not worth a switch
+  return (keep: cur.ping <= best.ping * 4 ~/ 3 + 50, order: order);
+}
+
+void _modeSnack(String ru, String en) {
+  final context = rootNavKey.currentContext;
+  if (context == null || !context.mounted) return;
+  _snack(context, ru, en);
+}
+
+/// Build-111: turning the Gemini mode on checks every server of the active subscription for Gemini
+/// right away and then connects to the best one — the fastest server Gemini works through; the
+/// server in use stays when Gemini works there and its ping is close to the best. Connected: the
+/// check runs through the tunnel (the server in use fully, the rest through the core's API), then
+/// each candidate is selected and checked once more before it is kept. Disconnected: the full check
+/// through the test core, then a connection to the best server. Turning the mode off (or
+/// [happGeminiModeCancel]) calls it all off at once: nothing is connected afterwards.
+Future<void> happGeminiModeAutoRun(ProviderContainer ref) async {
+  happGeminiModeCancel(ref);
+  final gen = ++_ModeRun.gen;
+  final cancel = Completer<void>();
+  _ModeRun.cancel = cancel;
+  bool cancelled() => gen != _ModeRun.gen || !ref.read(HappifyPrefs.geminiMode);
+  final profile = ref.read(activeProfileProvider).valueOrNull;
+  if (profile == null) return;
+  final status = ref.read(connectionNotifierProvider).valueOrNull;
+  final connected = status is Connected || status is HotReloading;
+  _ModeRun.connected = connected;
+  if (!connected) {
+    final context = rootNavKey.currentContext;
+    if (context == null || !context.mounted) return;
+    ref.read(happGeminiModeChecking.notifier).state = profile.id;
+    try {
+      _modeSnack('Gemini: проверяю серверы…', 'Gemini: checking the servers…');
+      await happGeminiConnectBest(context, profile, cancelled: cancelled);
+    } finally {
+      if (gen == _ModeRun.gen) ref.read(happGeminiModeChecking.notifier).state = null;
+    }
+    return;
+  }
+  // a check of this subscription under way (the watchdog's, a swipe): this one waits for it
+  ref.read(happGeminiModeChecking.notifier).state = profile.id;
+  var locked = false;
+  for (var i = 0; i < 100 && !cancelled(); i++) {
+    if (happGeminiLock(profile.id)) {
+      locked = true;
+      break;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+  }
+  if (!locked) {
+    if (gen == _ModeRun.gen) ref.read(happGeminiModeChecking.notifier).state = null;
+    if (!cancelled()) _modeSnack('Gemini уже проверяется, подождите немного', 'Gemini is being checked, wait a moment');
+    return;
+  }
+  try {
+    _modeSnack('Gemini: проверяю серверы…', 'Gemini: checking the servers…');
+    await HappSwitchActivity.waitIdle();
+    if (cancelled()) return;
+    final ran = await happGeminiConnected(ref, profile.id, lock: false, cancelled: cancelled, cancel: cancel.future);
+    if (!ran || cancelled()) return;
+    final group = ref.read(proxiesOverviewNotifierProvider).valueOrNull;
+    if (group == null) return;
+    final current = group.selected.isEmpty ? null : group.selected;
+    final tags = [
+      for (final p in group.items)
+        if (!p.isGroup && p.isVisible) p.tag,
+    ];
+    final choice = happGeminiModeChoice(
+      cache: ref.read(happGeminiCache),
+      profileId: profile.id,
+      tags: tags,
+      current: current,
+      now: DateTime.now(),
+    );
+    happGeminiClearProgress(ref, profile.id);
+    if (choice.keep && current != null) {
+      final ping = happGeminiOf(ref.read(happGeminiCache), profile.id, current, DateTime.now())?.ping ?? 0;
+      final ms = ping > 0 ? ' ($ping мс)' : '';
+      final msEn = ping > 0 ? ' ($ping ms)' : '';
+      _modeSnack(
+        'Gemini работает на ${happCleanName(current)}$ms — оставляю этот сервер',
+        'Gemini works on ${happCleanName(current)}$msEn — keeping this server',
+      );
+      return;
+    }
+    if (choice.order.isEmpty) {
+      _modeSnack('Gemini не работает ни через один сервер — сервер не меняю', 'Gemini works through no server — the server stays');
+      return;
+    }
+    _modeSnack('Gemini: подключаюсь к лучшему серверу…', 'Gemini: connecting to the best server…');
+    final kept = await _switchToBest(
+      ref,
+      profile.id,
+      from: current,
+      epoch: () => !cancelled(),
+      notify: false,
+      order: choice.order,
+      cancel: cancel.future,
+    );
+    if (cancelled()) return;
+    if (kept != null) {
+      final ping = happGeminiOf(ref.read(happGeminiCache), profile.id, kept, DateTime.now())?.ping ?? 0;
+      _modeSnack(
+        'Gemini: подключено к ${happCleanName(kept)}${ping > 0 ? ' ($ping мс)' : ''}',
+        'Gemini: connected to ${happCleanName(kept)}${ping > 0 ? ' ($ping ms)' : ''}',
+      );
+    } else {
+      _modeSnack('Не нашёл сервер, через который работает Gemini — сервер не меняю', 'Found no server Gemini works through — the server stays');
+    }
+  } finally {
+    happGeminiUnlock(ref, profile.id);
+    if (gen == _ModeRun.gen) ref.read(happGeminiModeChecking.notifier).state = null;
+  }
+}
+
+/// Calls the Gemini mode's own check off at once (the mode turned off, «Отменить», the VPN gone):
+/// its requests are dropped, its progress cleared, nothing is connected afterwards.
+void happGeminiModeCancel(ProviderContainer ref) {
+  _ModeRun.gen++;
+  final c = _ModeRun.cancel;
+  if (c != null && !c.isCompleted) c.complete();
+  _ModeRun.cancel = null;
+  final id = ref.read(happGeminiModeChecking);
+  if (id == null) return;
+  ref.read(happGeminiModeChecking.notifier).state = null;
+  happGeminiClearProgress(ref, id);
+  // the test core of the VPN-off check stops too
+  if (!_ModeRun.connected) {
+    try {
+      ref.read(hiddifyCoreServiceProvider).offlineTest.cancel();
+    } catch (_) {
+      // no core (tests): nothing to stop
+    }
+  }
+}
+
+/// The VPN stopped or started under the mode's check through the tunnel: it is called off.
+void happGeminiModeOnConnectionChange(ProviderContainer ref) {
+  if (ref.read(happGeminiModeChecking) != null && _ModeRun.connected) happGeminiModeCancel(ref);
 }
 
 /// The long-press on ✦: the best Gemini server in one tap, the mode, and what the colours mean.
@@ -734,6 +942,8 @@ class HappGeminiModeSwitch extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final on = ref.watch(HappifyPrefs.geminiMode);
+    final checking = ref.watch(happGeminiModeChecking);
+    final progress = checking == null ? null : happGeminiProgressOf(ref.watch(happGeminiPending), ref.watch(happGeminiTotal), checking);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
       child: Column(
@@ -766,6 +976,7 @@ class HappGeminiModeSwitch extends ConsumerWidget {
                 : hr(context, 'Все серверы, без проверок Gemini', 'All servers, no Gemini checks'),
             style: TextStyle(fontSize: 12, color: Theme.of(context).hintColor),
           ),
+          if (on && checking != null) HappGeminiModeProgress(progress: progress),
         ],
       ),
     );
@@ -779,17 +990,63 @@ class HappGeminiModeChip extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     if (!ref.watch(HappifyPrefs.geminiMode)) return const SizedBox.shrink();
+    final checking = ref.watch(happGeminiModeChecking);
+    final progress = checking == null ? null : happGeminiProgressOf(ref.watch(happGeminiPending), ref.watch(happGeminiTotal), checking);
+    final label = checking == null
+        ? hr(context, 'Режим: Gemini', 'Mode: Gemini')
+        : progress == null
+        ? hr(context, 'Gemini: проверяю…', 'Gemini: checking…')
+        : hr(context, 'Gemini: проверено ${progress.done} из ${progress.total}', 'Gemini: checked ${progress.done} of ${progress.total}');
     return Padding(
       padding: const EdgeInsets.only(top: 6, bottom: 2),
-      child: ActionChip(
-        avatar: const Icon(Icons.auto_awesome_rounded, size: 16, color: Color(0xFF4F8BF9)),
-        label: Text(hr(context, 'Режим: Gemini', 'Mode: Gemini')),
+      child: InputChip(
+        avatar: checking == null
+            ? const Icon(Icons.auto_awesome_rounded, size: 16, color: Color(0xFF4F8BF9))
+            : const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+        label: Text(label),
         visualDensity: VisualDensity.compact,
+        // «✕» while the mode's check runs: calls it off (the mode stays on)
+        onDeleted: checking == null ? null : () => happGeminiModeCancel(ProviderScope.containerOf(context, listen: false)),
+        deleteIcon: const Icon(Icons.close_rounded, size: 16),
+        deleteButtonTooltipMessage: hr(context, 'Отменить проверку', 'Cancel the check'),
         onPressed: () => showModalBottomSheet<void>(
           context: context,
           showDragHandle: true,
           builder: (_) => const SafeArea(child: HappGeminiModeSwitch()),
         ),
+      ),
+    );
+  }
+}
+
+/// «Проверено X из N · Отменить» under the mode switch while the mode's own check runs.
+class HappGeminiModeProgress extends StatelessWidget {
+  const HappGeminiModeProgress({super.key, required this.progress});
+
+  final ({int done, int total})? progress;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = progress;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Row(
+        children: [
+          const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              p == null
+                  ? hr(context, 'Проверяю Gemini, потом подключу лучший…', 'Checking Gemini, then connecting the best…')
+                  : hr(context, 'Gemini: проверено ${p.done} из ${p.total}', 'Gemini: checked ${p.done} of ${p.total}'),
+              style: const TextStyle(fontSize: 13),
+            ),
+          ),
+          TextButton(
+            onPressed: () => happGeminiModeCancel(ProviderScope.containerOf(context, listen: false)),
+            child: Text(hr(context, 'Отменить', 'Cancel')),
+          ),
+        ],
       ),
     );
   }

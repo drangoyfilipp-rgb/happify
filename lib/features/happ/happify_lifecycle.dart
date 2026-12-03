@@ -85,6 +85,14 @@ class HappifyLifecycle extends HookConsumerWidget {
     ref.listen(happFailoverRuntimeProvider, (_, _) {});
     // режим «Gemini»: the server in use checked for Gemini while connected (nothing in «Обычный»)
     ref.listen(happGeminiWatchdogProvider, (_, _) {});
+    // build-111: the mode's own check on entering is called off the moment the mode goes off, by
+    // whatever way, or the VPN under it stops or starts
+    ref.listen<bool>(HappifyPrefs.geminiMode, (prev, on) {
+      if (prev == true && !on) happGeminiModeCancel(ProviderScope.containerOf(context, listen: false));
+    });
+    ref.listen<bool>(serviceRunningProvider, (prev, next) {
+      if (prev != null && prev != next) happGeminiModeOnConnectionChange(ProviderScope.containerOf(context, listen: false));
+    });
     // «Уведомления» about the subscriptions and the VPN
     ref.listen(happNotificationsWatcherProvider, (_, _) {});
     // «Диагностика» records failures from the start

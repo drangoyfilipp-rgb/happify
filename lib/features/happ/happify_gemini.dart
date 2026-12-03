@@ -364,6 +364,9 @@ void _store(ProviderContainer ref, String profileId, String tag, HappGeminiResul
   if (p != null) ref.read(happGeminiPending.notifier).state = {...ref.read(happGeminiPending), profileId: {...p}..remove(tag)};
 }
 
+/// Clears «Gemini: проверено X из N» of [profileId] at once (build-111: the mode's check called off).
+void happGeminiClearProgress(ProviderContainer ref, String profileId) => _pending(ref, profileId, null);
+
 /// Keeps [result] for [tag] of [profileId] (the watchdog's checks too).
 void happGeminiStore(ProviderContainer ref, String profileId, String tag, HappGeminiResult result) =>
     _store(ref, profileId, tag, result);
@@ -555,8 +558,15 @@ Future<HappGeminiResult> happGeminiFullCheck({
   required String testUrl,
   int? knownPing,
   bool Function()? cancelled,
+  Future<void>? cancel,
 }) async {
   final drop = Completer<void>();
+  // build-111: the Gemini mode turned off drops the requests under way at once
+  unawaited(
+    cancel?.then((_) {
+      if (!drop.isCompleted) drop.complete();
+    }),
+  );
   final answered = Completer<void>();
   Future<HappGeminiFetchResult> gemini(String url) async {
     for (var attempt = 0; attempt < 2; attempt++) {
@@ -690,6 +700,8 @@ Future<bool> happGeminiTest(BuildContext context, ProfileEntity profile, {String
 /// Connected to [profileId]: the server in use gets the full check through the local port; every
 /// other one is probed through the core's API, six at a time, its probes at once. True when it
 /// ran to its end with the same subscription connected.
+/// [cancelled] / [cancel] (build-111, the Gemini mode's own check): called off, nothing more is
+/// stored and the requests under way are dropped at once.
 Future<bool> happGeminiConnected(
   ProviderContainer ref,
   String profileId, {
@@ -697,11 +709,15 @@ Future<bool> happGeminiConnected(
   BuildContext? context,
   Set<String> skip = const {},
   bool lock = true,
+  bool Function()? cancelled,
+  Future<void>? cancel,
 }) async {
-  if (!lock) return _connectedRun(ref, profileId, only: only, context: context, skip: skip);
+  if (!lock) {
+    return _connectedRun(ref, profileId, only: only, context: context, skip: skip, cancelled: cancelled, cancel: cancel);
+  }
   if (!_busyProfiles.add(profileId)) return false;
   try {
-    return await _connectedRun(ref, profileId, only: only, context: context, skip: skip);
+    return await _connectedRun(ref, profileId, only: only, context: context, skip: skip, cancelled: cancelled, cancel: cancel);
   } finally {
     _busyProfiles.remove(profileId);
     _pending(ref, profileId, null);
@@ -714,6 +730,8 @@ Future<bool> _connectedRun(
   String? only,
   BuildContext? context,
   Set<String> skip = const {},
+  bool Function()? cancelled,
+  Future<void>? cancel,
 }) async {
   final live = ref.read(proxiesOverviewNotifierProvider).valueOrNull;
   if (live == null || live.items.isEmpty) return false;
@@ -725,7 +743,10 @@ Future<bool> _connectedRun(
   if (servers.isEmpty) return false;
   _pending(ref, profileId, {for (final s in servers) s.tag});
   final selected = live.selected;
-  bool stillHere() => ref.read(serviceRunningProvider) && ref.read(activeProfileProvider).valueOrNull?.id == profileId;
+  bool stillHere() =>
+      !(cancelled?.call() ?? false) &&
+      ref.read(serviceRunningProvider) &&
+      ref.read(activeProfileProvider).valueOrNull?.id == profileId;
 
   final api = options.enableClashApi && options.webSecret.isNotEmpty
       ? HappClashApi(port: options.clashApiPort, secret: options.webSecret)
@@ -746,6 +767,7 @@ Future<bool> _connectedRun(
         secret: _secretOf(ref),
         testUrl: options.connectionTestUrl,
         cancelled: () => !stillHere(),
+        cancel: cancel,
       );
       if (stillHere()) _store(ref, profileId, s.tag, r);
       return;
@@ -753,7 +775,7 @@ Future<bool> _connectedRun(
     if (api == null) return;
     Future<int?> probe(String url) async {
       try {
-        return await api.delay(s.tag, url: url, timeout: HappGeminiConfig.timeout);
+        return await api.delay(s.tag, url: url, timeout: HappGeminiConfig.timeout, cancel: cancel);
       } on HappClashUnavailable {
         return null;
       }
