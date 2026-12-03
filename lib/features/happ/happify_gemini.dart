@@ -11,11 +11,13 @@ import 'package:hiddify/features/happ/happ_home.dart';
 import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/happ/happify_offline_ping.dart';
+import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
 import 'package:hiddify/features/happ/reliability/happ_user_pick.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
+import 'package:hiddify/features/proxy/data/proxy_data_providers.dart';
 import 'package:hiddify/features/proxy/overview/proxies_overview_notifier.dart';
 import 'package:hiddify/features/settings/data/config_option_data_providers.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
@@ -759,6 +761,10 @@ Future<bool> _connectedRun(
     );
   }
 
+  // build-112: the servers the API heard nothing from, and how many went through the API at all
+  final silent = <String, HappGeminiResult>{};
+  var viaApi = 0;
+
   Future<void> one(OutboundInfo s) async {
     if (!stillHere()) return;
     if (s.tag == selected && options.enableMixedPort) {
@@ -770,6 +776,7 @@ Future<bool> _connectedRun(
         cancel: cancel,
       );
       if (stillHere()) _store(ref, profileId, s.tag, r);
+      HappCheckLog.add('gemini', 'in use [${s.tag}] through the port: ${r.verdict.name} ${r.ping}ms');
       return;
     }
     if (api == null) return;
@@ -788,11 +795,20 @@ Future<bool> _connectedRun(
       reach = await Future.wait([for (final u in HappGeminiConfig.reachUrls) probe(u)]);
     }
     if (!stillHere()) return;
-    _store(ref, profileId, s.tag, (
+    final result = (
       verdict: happGeminiFromReach(reach: reach),
       ping: happMedianPing(first[0] != null ? [first[0]] : reach),
       at: DateTime.now(),
-    ));
+    );
+    viaApi++;
+    if (result.ping <= 0 && result.verdict == HappGeminiVerdict.noAnswer) {
+      // held back until the end: every server failing at once is the probe, not the servers
+      silent[s.tag] = result;
+      final p = ref.read(happGeminiPending)[profileId];
+      if (p != null) ref.read(happGeminiPending.notifier).state = {...ref.read(happGeminiPending), profileId: {...p}..remove(s.tag)};
+      return;
+    }
+    _store(ref, profileId, s.tag, result);
   }
 
   var next = 0;
@@ -808,8 +824,26 @@ Future<bool> _connectedRun(
   }
 
   await Future.wait([for (var i = 0; i < HappGeminiConfig.parallel; i++) worker()]);
+  if (!stillHere()) return false;
+  if (happGeminiMeasurementFailed(viaApi: viaApi, silent: silent.length)) {
+    // build-112: every server failed through the core's API at once — the API is what failed. The
+    // rows are not painted red for it: the core's own URL test (the one «Проверить подключение»
+    // uses) measures them instead, and its fresh results are what the rows show.
+    HappCheckLog.add('gemini', 'all ${silent.length} API probes failed at once: measurement failure, none stored; core URL test instead');
+    try {
+      await ref.read(proxyRepositoryProvider).urlTest(live.tag).run();
+    } catch (_) {}
+  } else {
+    for (final e in silent.entries) {
+      _store(ref, profileId, e.key, e.value);
+    }
+    HappCheckLog.add('gemini', 'connected check: $viaApi via API, ${silent.length} no answer');
+  }
   return stillHere();
 }
+
+/// Build-112: a connected check whose API probes all failed (at least 3 of them) learnt nothing.
+bool happGeminiMeasurementFailed({required int viaApi, required int silent}) => viaApi >= 3 && silent == viaApi;
 
 /// The order the offline check takes the servers in: the ones the core's URL test heard from,
 /// fastest first, then the rest as listed (each of those gets the quick probe and is let go soon).

@@ -20,6 +20,7 @@ import 'package:hiddify/features/happ/happ_sub_update.dart';
 import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_profile_editor.dart';
+import 'package:hiddify/features/happ/happ_server_health.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
@@ -709,6 +710,7 @@ class HappHomeContent extends HookConsumerWidget {
     };
     final adding = ref.watch(addProfileNotifierProvider).isLoading;
     final liveness = ref.watch(happLivenessProvider);
+    final checkNote = ref.watch(happCheckNoteProvider);
     final linkStyle = TextStyle(fontSize: 13, color: c.subtitle, height: 1.2);
 
     Widget link(String text, VoidCallback onTap) => InkWell(
@@ -758,7 +760,9 @@ class HappHomeContent extends HookConsumerWidget {
                                   const SizedBox(width: 6),
                                 ],
                                 link(
-                                  happLivenessLine(context, liveness) ?? hr(context, 'Проверить подключение', 'Check the connection'),
+                                  (checkNote == null ? null : hr(context, checkNote.ru, checkNote.en)) ??
+                                      happLivenessLine(context, liveness) ??
+                                      hr(context, 'Проверить подключение', 'Check the connection'),
                                   () => ref.read(bottomSheetsNotifierProvider.notifier).showConnectionHealth(),
                                 ),
                               ],
@@ -1362,6 +1366,9 @@ class HappServerList extends HookConsumerWidget {
     final geminiTesting = ref.watch(happGeminiPending.select((p) => p[profile.id])) ?? const <String>{};
     final geminiSorted = ref.watch(happGeminiSorted.select((s) => s.contains(profile.id)));
     HappGeminiResult? gem(String tag) => happGeminiOf(geminiCache, profile.id, tag, now);
+    // build-112: the failover's probes, and one rule for every row: the newest measurement wins
+    final probes = ref.watch(happProbeStore);
+    HappMeasure? probeOf(String tag) => probes[happGeminiKey(profile.id, tag)];
 
     final liveItems = live == null
         ? const <OutboundInfo>[]
@@ -1605,7 +1612,7 @@ class HappServerList extends HookConsumerWidget {
                 tag: p.tag,
                 name: display(p.tag),
                 index: order[p.tag] ?? (1 << 19) + i,
-                ping: gem(p.tag)?.ping ?? happCoreDelay(p) ?? cached[p.tag],
+                ping: happRowPing(gemini: gem(p.tag), core: happCoreMeasure(p), probe: probeOf(p.tag), cached: happCoreDelay(p) ?? cached[p.tag]),
                 country:
                     happCountryFromName(p.tagDisplay.isEmpty ? p.tag : p.tagDisplay) ??
                     (p.ipinfo.countryCode.isEmpty ? null : p.ipinfo.countryCode),
@@ -1636,8 +1643,10 @@ class HappServerList extends HookConsumerWidget {
                 ru: Localizations.maybeLocaleOf(context)?.languageCode == 'ru',
               )
             : details[proxy.tag]?.subtitle ?? '${proxy.typeWithoutStatus.toUpperCase()} | JSON',
-        ping: (proxy.isGroup ? null : gem(proxy.tag)?.ping) ?? happCoreDelay(proxy),
-        gemini: proxy.isGroup ? null : gem(proxy.tag)?.verdict,
+        ping: proxy.isGroup
+            ? happCoreDelay(proxy)
+            : happRowPing(gemini: gem(proxy.tag), core: happCoreMeasure(proxy), probe: probeOf(proxy.tag), cached: happCoreDelay(proxy)),
+        gemini: proxy.isGroup ? null : happRowGemini(gem(proxy.tag), core: happCoreMeasure(proxy), probe: probeOf(proxy.tag)),
         speed: proxy.isGroup ? null : happFreshSpeed(speeds, proxy.tag, now),
         measuring:
             (pending?.containsKey(proxy.tag) ?? false) ||
@@ -1681,7 +1690,7 @@ class HappServerList extends HookConsumerWidget {
       for (final tag in ordered([
         for (final (i, s) in offline.indexed)
           if (!hidden.contains(s.tag) || s.tag == saved)
-            (tag: s.tag, name: display(s.tag), index: i, ping: gem(s.tag)?.ping ?? cached[s.tag], country: happCountryFromName(s.tag)),
+            (tag: s.tag, name: display(s.tag), index: i, ping: happRowPing(gemini: gem(s.tag), probe: probeOf(s.tag), cached: cached[s.tag]), country: happCountryFromName(s.tag)),
       ]))
         details[tag]!,
     ];
@@ -1699,8 +1708,8 @@ class HappServerList extends HookConsumerWidget {
       groupIcon: s.icon,
       subtitle: s.subtitle,
       // the last delay the core measured (or the Gemini check); nothing when it never did
-      ping: gem(s.tag)?.ping ?? cached[s.tag],
-      gemini: s.icon != null ? null : gem(s.tag)?.verdict,
+      ping: happRowPing(gemini: gem(s.tag), probe: probeOf(s.tag), cached: cached[s.tag]),
+      gemini: s.icon != null ? null : happRowGemini(gem(s.tag), probe: probeOf(s.tag)),
       speed: happFreshSpeed(speeds, s.tag, now),
       measuring: (pending?.containsKey(s.tag) ?? false) || geminiTesting.contains(s.tag),
       switching: switching.value == s.tag,

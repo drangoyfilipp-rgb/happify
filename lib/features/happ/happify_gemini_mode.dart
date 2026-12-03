@@ -10,10 +10,12 @@ import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_home.dart';
 import 'package:hiddify/features/happ/happ_switch_guard.dart';
+import 'package:hiddify/features/happ/happ_server_health.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_machine.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_runtime.dart';
 import 'package:hiddify/features/happ/reliability/happ_notifications.dart';
@@ -423,6 +425,10 @@ class HappGeminiWatchdog with InfraLogger {
         failoverBusy: happFailoverBusy(ref.read(happLivenessProvider)),
       );
       loggy.debug('gemini watchdog: [$current] ${r.verdict.name} → ${action.name}');
+      HappCheckLog.add('gemini', 'watchdog [$current]: ${r.verdict.name} ${r.ping}ms → ${action.name}');
+      // build-112: nothing at all through the server in use — the failover looks at once (it decides
+      // whether the server is dead; a Gemini timeout alone never switches)
+      if (r.verdict == HappGeminiVerdict.noAnswer && r.ping <= 0) happFailoverNudge('gemini check got no answer through [$current]');
       next = watch.nextIn(action, DateTime.now());
       if (action == HappGeminiWatchAction.replace) {
         // the search takes the subscription itself
@@ -477,6 +483,7 @@ Future<String?> _switchToBest(
   bool notify = true,
   List<String>? order,
   Future<void>? cancel,
+  bool fromDead = false,
 }) async {
   bool connected() => ref.read(serviceRunningProvider) && ref.read(activeProfileProvider).valueOrNull?.id == profileId;
   bool live() => connected() && (epoch?.call() ?? true);
@@ -498,6 +505,9 @@ Future<String?> _switchToBest(
   final repo = ref.read(proxyRepositoryProvider);
   String? kept;
   String? tried;
+  // build-112: the server in use is dead — the first candidate that answers at all is better than it
+  String? aliveFallback;
+  HappCheckLog.add('gemini', 'switch to best from [$from]${fromDead ? ' (dead)' : ''}: ${candidates.take(HappGeminiModeConfig.maxTrials).join(' | ')}');
   // called off after a candidate was selected to be checked (build-111: the mode turned off): the
   // server that was in use comes back, nothing is kept
   Future<String?> calledOff() async {
@@ -520,7 +530,10 @@ Future<String?> _switchToBest(
         fallback: false,
       ),
     );
-    if (!ok) continue;
+    if (!ok) {
+      HappCheckLog.add('gemini', 'select [$tag] refused by the core');
+      continue;
+    }
     tried = tag;
     // the core reports the new server within a moment
     for (var i = 0; i < 20 && ref.read(proxiesOverviewNotifierProvider).valueOrNull?.selected != tag; i++) {
@@ -536,11 +549,25 @@ Future<String?> _switchToBest(
     );
     if (!live()) return calledOff();
     happGeminiStore(ref, profileId, tag, r);
+    HappCheckLog.add('gemini', 'candidate [$tag] through the port: ${r.verdict.name} ${r.ping}ms');
     if (r.verdict == HappGeminiVerdict.ok) {
       kept = tag;
       break;
     }
+    if (fromDead && aliveFallback == null && r.ping > 0 && r.verdict != HappGeminiVerdict.blocked) aliveFallback = tag;
   }
+  if (kept == null && aliveFallback != null) {
+    // no Gemini confirmed, but the old server is dead: a working connection first
+    kept = aliveFallback;
+    if (live()) {
+      await happWithDeadline<bool>(
+        () async => (await repo.selectProxy(group.tag, aliveFallback!).run()).isRight(),
+        deadline: happSelectDeadline,
+        fallback: false,
+      );
+    }
+  }
+  HappCheckLog.add('gemini', 'switch to best → ${kept ?? 'nothing kept'}');
   final isRu = ref.read(localePreferencesProvider).languageCode == 'ru';
   final prefs = ref.read(sharedPreferencesProvider).valueOrNull;
   final was = from == null ? '' : happCleanName(from);
@@ -562,8 +589,8 @@ Future<String?> _switchToBest(
     }
     return kept;
   }
-  // nothing better: the server that was in use comes back
-  if (tried != null && from != null && live()) {
+  // nothing better: the server that was in use comes back (not a dead one: then the failover decides)
+  if (tried != null && from != null && live() && !fromDead) {
     await happWithDeadline<bool>(
       () async => (await repo.selectProxy(group.tag, from).run()).isRight(),
       deadline: happSelectDeadline,
@@ -720,12 +747,17 @@ abstract final class _ModeRun {
 /// What the mode's check decides from its results: [keep] the server in use (Gemini works there and
 /// its ping is close to the best one's), else the servers to try, fastest first (each is checked
 /// once more through the tunnel before it is kept).
+/// Build-112: [alive] tag → the newest measurement the rows show; when the server in use is dead by
+/// it ([currentDead]) and no Gemini server is known, the order goes on to the servers that answer
+/// at all (fastest first) — a working connection before an unknown Gemini.
 ({bool keep, List<String> order}) happGeminiModeChoice({
   required Map<String, HappGeminiResult> cache,
   required String profileId,
   required List<String> tags,
   required String? current,
   required DateTime now,
+  bool currentDead = false,
+  Map<String, HappMeasure?> alive = const {},
 }) {
   final cur = current == null ? null : happGeminiWithin(cache, profileId, current, now, HappGeminiModeConfig.okFor);
   final others = <({String tag, int ping, int rank})>[];
@@ -740,6 +772,15 @@ abstract final class _ModeRun {
     return p != 0 ? p : a.rank.compareTo(b.rank);
   });
   final order = [for (final o in others) o.tag];
+  if (currentDead) {
+    final blocked = happGeminiPools(cache, profileId, tags, now).blocked;
+    final extra = [
+      for (final e in alive.entries)
+        if (e.key != current && !order.contains(e.key) && !blocked.contains(e.key) && e.value != null && e.value!.ms > 0)
+          (tag: e.key, ms: e.value!.ms),
+    ]..sort((a, b) => a.ms.compareTo(b.ms));
+    return (keep: false, order: [...order, for (final x in extra) x.tag]);
+  }
   if (cur == null || cur.verdict != HappGeminiVerdict.ok) return (keep: false, order: order);
   final best = others.firstOrNull;
   if (best == null || best.ping >= 1 << 30 || cur.ping <= 0) return (keep: true, order: order);
@@ -811,12 +852,27 @@ Future<void> happGeminiModeAutoRun(ProviderContainer ref) async {
       for (final p in group.items)
         if (!p.isGroup && p.isVisible) p.tag,
     ];
+    final now = DateTime.now();
+    final measures = happMeasuresOf(
+      group.items.where((p) => !p.isGroup && p.isVisible),
+      profileId: profile.id,
+      gemini: ref.read(happGeminiCache),
+      probes: ref.read(happProbeStore),
+      now: now,
+    );
+    final currentDead = current != null && (measures[current]?.ms ?? 0) < 0;
     final choice = happGeminiModeChoice(
       cache: ref.read(happGeminiCache),
       profileId: profile.id,
       tags: tags,
       current: current,
-      now: DateTime.now(),
+      now: now,
+      currentDead: currentDead,
+      alive: measures,
+    );
+    HappCheckLog.add(
+      'gemini',
+      'mode check done: current [$current] ${currentDead ? 'DEAD' : 'alive/unknown'}, keep ${choice.keep}, order ${choice.order.take(5).join(' | ')}',
     );
     happGeminiClearProgress(ref, profile.id);
     if (choice.keep && current != null) {
@@ -830,6 +886,7 @@ Future<void> happGeminiModeAutoRun(ProviderContainer ref) async {
       return;
     }
     if (choice.order.isEmpty) {
+      if (currentDead) happFailoverNudge('gemini mode: [$current] dead, no Gemini candidate');
       _modeSnack('Gemini не работает ни через один сервер — сервер не меняю', 'Gemini works through no server — the server stays');
       return;
     }
@@ -842,6 +899,7 @@ Future<void> happGeminiModeAutoRun(ProviderContainer ref) async {
       notify: false,
       order: choice.order,
       cancel: cancel.future,
+      fromDead: currentDead,
     );
     if (cancelled()) return;
     if (kept != null) {

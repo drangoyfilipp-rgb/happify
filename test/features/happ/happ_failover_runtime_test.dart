@@ -6,6 +6,8 @@ import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/happ/happ_server_health.dart';
+import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_machine.dart';
@@ -51,6 +53,9 @@ class _Api extends HappClashApi {
   /// The API itself does not answer (build-111 tests).
   bool unavailable = false;
 
+  /// Tags whose probe gets no answer (build-112 tests).
+  final dead = <String>{};
+
   @override
   Future<int?> delay(
     String tag, {
@@ -60,6 +65,7 @@ class _Api extends HappClashApi {
   }) {
     calls.add(tag);
     if (unavailable) return Future.error(const HappClashUnavailable('test'));
+    if (dead.contains(tag)) return Future.value();
     return hold[tag]?.future ?? Future.value(100);
   }
 
@@ -107,6 +113,8 @@ void main() {
     String? saved,
     bool screenOn = true,
     bool fast = false,
+    Future<bool?> Function()? port,
+    void Function(_Api api)? setUp,
   }) async {
     SharedPreferences.setMockInitialValues({
       'haptic_feedback': false,
@@ -114,6 +122,7 @@ void main() {
     });
     repository = _Repository();
     api = _Api();
+    setUp?.call(api);
     screen = StreamController<bool>.broadcast();
     container = ProviderContainer(
       overrides: [
@@ -139,6 +148,7 @@ void main() {
         // counted probes only: the background round has its own test
         backgroundChecks: fast,
         onMobileData: () async => false,
+        fallbackProbe: port,
       );
       ref.onDispose(r.dispose);
       return r;
@@ -379,6 +389,38 @@ void main() {
     expect(repository.selects.last, isNot(_prague));
     final chosen = repository.selects.last;
     expect(api.count(chosen), 2, reason: 'one background probe and one re-test: no full round at switch time');
+    await disconnect(tester);
+  });
+
+  testWidgets('build-112: the core API passes, the local port fails, the apps\' traffic is fine — no switch; the probe is in the shared store', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, fast: true, port: () async => false);
+    await tester.pump(const Duration(seconds: 40));
+    expect(repository.selects, isEmpty, reason: 'the core\'s own test (what «Проверить подключение» shows) says alive');
+    expect(runtime.machine.level, HappLiveness.ok);
+    expect(container.read(happProbeStore)[happGeminiKey('p', _prague)]?.ms, 100);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-112: every API probe fails while the server in use is dead — candidates are tried by switching through the port', (tester) async {
+    late _Repository repo;
+    await connect(
+      tester,
+      selected: _prague,
+      saved: _prague,
+      fast: true,
+      setUp: (a) => a.dead.addAll({happMainSelectorTag, _prague, _helsinki, _stockholm}),
+      // only Стокгольм carries traffic
+      port: () async => repo.selects.isNotEmpty && repo.selects.last == _stockholm,
+    );
+    repo = repository;
+    for (var i = 0; i < 40 && runtime.machine.current != _stockholm; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(repository.selects, containsAllInOrder([_helsinki, _stockholm]));
+    expect(runtime.machine.current, _stockholm);
+    await tester.pump(const Duration(seconds: 10));
+    expect(runtime.machine.current, _stockholm, reason: 'verified through the port, kept');
+    expect(container.read(happProbeStore)[happGeminiKey('p', _helsinki)]?.ms, -1);
     await disconnect(tester);
   });
 }

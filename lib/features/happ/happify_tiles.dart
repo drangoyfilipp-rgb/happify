@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hiddify/core/app_info/app_info_provider.dart';
@@ -175,6 +176,13 @@ class HappifyGeneralTiles extends ConsumerWidget {
           onChanged: ref.read(HappifyPrefs.checkUpdates.notifier).update,
         ),
         const HappifyCheckUpdateNowTile(),
+        // build-112: what the failover and the Gemini checks measured, to copy and send
+        ListTile(
+          leading: const Icon(Icons.receipt_long_rounded),
+          title: Text(hr(context, 'Журнал проверки', 'Check log')),
+          subtitle: Text(hr(context, 'Что проверяло автопереключение и Gemini — скопировать и прислать', 'What the failover and Gemini checks did — copy and send')),
+          onTap: () => happShowCheckLog(context),
+        ),
         // the rest works well as it is; it is there for whoever wants to change it
         if (ref.watch(HappifyPrefs.expertMode)) ...[
         SwitchListTile.adaptive(

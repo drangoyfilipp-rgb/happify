@@ -8,11 +8,13 @@ import 'package:hiddify/core/utils/preferences_utils.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_home.dart';
+import 'package:hiddify/features/happ/happ_server_health.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
+import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
 import 'package:hiddify/features/happ/reliability/happ_core_log_tap.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_machine.dart';
@@ -40,6 +42,100 @@ typedef HappLivenessState = ({HappLiveness level, String? movedTo});
 
 final happLivenessProvider = StateProvider<HappLivenessState>((ref) => (level: HappLiveness.idle, movedTo: null));
 
+/// Build-112: a plain words status under the power button when the checks themselves are in doubt
+/// (every probe failed at once, the local path fails while the server answers, nothing to switch
+/// to). Null: the usual liveness line.
+typedef HappCheckNote = ({String ru, String en});
+final happCheckNoteProvider = StateProvider<HappCheckNote?>((ref) => null);
+
+/// Another part of the app saw the server in use fail (the Gemini check got no answer through it):
+/// the failover probes it at once instead of at its next turn.
+final _nudges = StreamController<String>.broadcast();
+void happFailoverNudge(String why) => _nudges.add(why);
+
+/// What one liveness probe of the server in use says.
+enum HappProbeOutcome { ok, dead, unknown }
+
+/// Build-112: the server in use is probed two ways at once — the core's API (a request through the
+/// outbound itself) and the local proxy port (inbound → routing → DNS → selector: the way the apps'
+/// traffic really goes). Build-111 trusted the API alone, and a server whose 204 passed there while
+/// nothing else got through (DNS or routing broken through it) stayed «green» for good.
+/// [apiAnswered] false: the API itself could not be asked. [portDistrusted]: the port path failed on
+/// several servers while the API passed on them — a local problem, not the server's; the API decides.
+/// The API passing and the port failing counts as dead only with [realTrafficFailing] (the apps'
+/// own connections through the tunnel failing lately): the port alone is never enough to leave a
+/// server the core's own test (the one «Проверить подключение» shows) calls alive.
+({HappProbeOutcome outcome, bool pathOnly}) happJudgeProbe({
+  required bool apiAnswered,
+  required int? apiDelay,
+  required bool? viaPort,
+  bool portDistrusted = false,
+  bool realTrafficFailing = false,
+}) {
+  if (!apiAnswered) {
+    return (outcome: viaPort == null ? HappProbeOutcome.unknown : (viaPort ? HappProbeOutcome.ok : HappProbeOutcome.dead), pathOnly: false);
+  }
+  if (apiDelay != null && apiDelay > 0) {
+    if (viaPort == false && !portDistrusted && realTrafficFailing) return (outcome: HappProbeOutcome.dead, pathOnly: true);
+    return (outcome: HappProbeOutcome.ok, pathOnly: false);
+  }
+  // the API's own test failed, but the real path carries traffic: the server works
+  if (viaPort == true) return (outcome: HappProbeOutcome.ok, pathOnly: false);
+  return (outcome: HappProbeOutcome.dead, pathOnly: false);
+}
+
+/// Build-112: the port path failing while the API passes, on [distinct] different servers within
+/// [window], is the phone's own path (DNS, routing), not the servers: the port is not trusted for
+/// [distrustFor], so the failover does not hop over every server for nothing.
+class HappPathWatch {
+  HappPathWatch({this.distinct = 2, this.window = const Duration(minutes: 10), this.distrustFor = const Duration(minutes: 10)});
+
+  final int distinct;
+  final Duration window;
+  final Duration distrustFor;
+  final _seen = <String, DateTime>{};
+  DateTime? _until;
+
+  bool distrusted(DateTime now) {
+    final u = _until;
+    return u != null && now.isBefore(u);
+  }
+
+  /// [server] passed the API and failed the port; true when that makes the port distrusted now.
+  bool onPathOnly(String server, DateTime now) {
+    _seen.removeWhere((_, at) => now.difference(at) > window);
+    _seen[server] = now;
+    if (_seen.length >= distinct && !distrusted(now)) {
+      _until = now.add(distrustFor);
+      _seen.clear();
+      return true;
+    }
+    return false;
+  }
+
+  /// The port carried traffic: whatever was wrong with it is over.
+  void onPortOk() {
+    _seen.clear();
+    _until = null;
+  }
+}
+
+/// Build-112: a probe round where every server failed at once says more about the probe than
+/// about the servers (the core's API broken, the test URL blocked): at least [min] servers asked,
+/// none answered.
+bool happAllProbesFailed(Map<String, int?> delays, {int min = 3}) =>
+    delays.length >= min && delays.values.every((d) => d == null || d <= 0);
+
+/// The candidates by what the rows show (the newest measurement of each, see [happRowPing]): the
+/// ones measured alive, fastest first. [measures] tag → the newest measurement.
+List<String> happAliveByRows(Map<String, HappMeasure?> measures, {Set<String> exclude = const {}}) {
+  final alive = [
+    for (final e in measures.entries)
+      if (!exclude.contains(e.key) && e.value != null && e.value!.ms > 0) (tag: e.key, ms: e.value!.ms),
+  ]..sort((a, b) => a.ms.compareTo(b.ms));
+  return [for (final a in alive) a.tag];
+}
+
 /// Runs the liveness probe and the failover while connected (kept alive by HappifyLifecycle).
 final happFailoverRuntimeProvider = Provider<void>((ref) {
   final connected = ref.watch(
@@ -65,6 +161,7 @@ final happFailoverRuntimeProvider = Provider<void>((ref) {
     // after this build: a provider may not change another while it builds
     Future.microtask(() {
       ref.read(happLivenessProvider.notifier).state = (level: HappLiveness.idle, movedTo: null);
+      ref.read(happCheckNoteProvider.notifier).state = null;
       unawaited(HappPlatform.setLiveness(HappLiveness.idle));
     });
   }
@@ -78,17 +175,26 @@ final happFailoverRuntimeProvider = Provider<void>((ref) {
     profileId: profileId,
     api: HappClashApi(port: options.clashApiPort, secret: options.webSecret),
     testUrl: options.connectionTestUrl,
-    // the core's API not answering: the server in use is still probed, the way the apps' traffic
-    // goes (the local proxy port, through the selector), so a dead server never goes unnoticed
+    // build-112: the server in use is always probed the way the apps' traffic goes too (the local
+    // proxy port: inbound → routing → DNS → selector), beside the core's API
     fallbackProbe: options.enableMixedPort
         ? () async {
+            // the port itself not open: nothing learnt about the server
+            try {
+              final socket = await Socket.connect('127.0.0.1', options.mixedPort, timeout: const Duration(seconds: 1));
+              socket.destroy();
+            } catch (_) {
+              return null;
+            }
             final secret = ref.read(ConfigOptions.localProxyAuth) ? ref.read(ConfigOptions.lanSharingPassword) : '';
             final r = await happGeminiFetch(
               options.connectionTestUrl,
               port: options.mixedPort,
               secret: secret,
-              timeout: const Duration(seconds: 4),
+              timeout: const Duration(seconds: 5),
             );
+            // a 407 is the port refusing the app, not the server failing
+            if (r.status == 407) return null;
             return r.status > 0;
           }
         : null,
@@ -122,6 +228,7 @@ class HappFailoverRuntime with InfraLogger {
     @visibleForTesting this.backgroundChecks = true,
     @visibleForTesting this.guardEvery = const Duration(seconds: 5),
     @visibleForTesting this.busyMax = const Duration(minutes: 2),
+    @visibleForTesting this.trialSettle = const Duration(milliseconds: 800),
     this.fallbackProbe,
   }) : _onMobileData = onMobileData,
        machine = HappFailoverMachine(timing: timing, autoSwitch: ref.read(happFailoverPref)),
@@ -147,11 +254,35 @@ class HappFailoverRuntime with InfraLogger {
   final Duration guardEvery;
   final Duration busyMax;
 
-  /// The server in use probed through the local proxy port, when the core's API does not answer:
-  /// true it answered, false not, null can not tell.
+  /// After a trial selection, before its probe through the port (build-112).
+  final Duration trialSettle;
+
+  /// The server in use probed through the local proxy port (the apps' real path), beside the core's
+  /// API on every probe (build-112): true it answered, false not, null can not tell.
   final Future<bool?> Function()? fallbackProbe;
   Timer? _guard;
   int _guardTicks = 0;
+
+  /// Build-112: the local port's path in doubt (see [HappPathWatch]).
+  final path = HappPathWatch();
+  HappProbeOutcome? _lastOutcome;
+  bool _mismatch = false;
+
+  /// How long the last port probe that answered took (for the list's ping), ms.
+  int _lastPortMs = 0;
+
+  Future<bool?> _portProbe() async {
+    final probe = fallbackProbe;
+    if (probe == null) return null;
+    final watch = Stopwatch()..start();
+    try {
+      final r = await probe();
+      if (r == true) _lastPortMs = watch.elapsedMilliseconds > 0 ? watch.elapsedMilliseconds : 1;
+      return r;
+    } catch (_) {
+      return null;
+    }
+  }
   int? _busySinceTick;
   int _busyToken = 0;
   int _unavailableStreak = 0;
@@ -237,6 +368,14 @@ class HappFailoverRuntime with InfraLogger {
     );
     _subs.add((_screenEvents ?? HappPlatform.screen).listen((on) => _apply(machine.onScreen(on: on, now: DateTime.now()))));
     _subs.add(HappCoreLogTap.failures.listen((e) => _onFailure(e.at, e.failure.host, e.failure.viaProxy)));
+    _subs.add(
+      _nudges.stream.listen((why) {
+        if (_disposed) return;
+        _log('nudge: $why');
+        onTrouble(after: const Duration(milliseconds: 300));
+      }),
+    );
+    _log('start on [${machine.current ?? '?'}], test ${Uri.tryParse(testUrl)?.host ?? testUrl}, port probe ${fallbackProbe != null ? 'on' : 'off'}');
     unawaited(
       (_isScreenOn ?? HappPlatform.isScreenOn)().then((on) {
         if (!_disposed) machine.screenOn = on;
@@ -344,6 +483,23 @@ class HappFailoverRuntime with InfraLogger {
     }
   }
 
+  /// One line to the log and to «Журнал проверки».
+  void _log(String m) {
+    loggy.info('failover: $m');
+    HappCheckLog.add('failover', m);
+  }
+
+  void _note(HappCheckNote? note) {
+    if (_disposed) return;
+    final n = ref.read(happCheckNoteProvider.notifier);
+    if (n.state != note) n.state = note;
+  }
+
+  void _record(String tag, int? ms) {
+    if (_disposed) return;
+    happRecordProbe(ref.read(happProbeStore.notifier), profileId, tag, ms);
+  }
+
   void dispose() {
     _disposed = true;
     _timer?.cancel();
@@ -428,8 +584,18 @@ class HappFailoverRuntime with InfraLogger {
     _apply(machine.userSelected(pick.outboundTag, isGroup: isGroup));
   }
 
+  /// The apps' failed connections through the tunnel lately (build-112), for [happJudgeProbe].
+  final _recentFailures = <({DateTime at, String host})>[];
+
+  bool _realTrafficFailing(DateTime now) {
+    _recentFailures.removeWhere((f) => now.difference(f.at) > const Duration(seconds: 60));
+    return _recentFailures.length >= 3 && _recentFailures.map((f) => f.host).toSet().length >= 2;
+  }
+
   void _onFailure(DateTime at, String? host, bool viaProxy) {
     if (_disposed || !viaProxy || host == null) return;
+    _recentFailures.add((at: at, host: host));
+    if (_recentFailures.length > 50) _recentFailures.removeAt(0);
     if (burst.add(at, host)) {
       loggy.debug('failover: a burst of failed connections');
       _apply(machine.onPassiveSignal(now: at));
@@ -503,32 +669,69 @@ class HappFailoverRuntime with InfraLogger {
     HappFailoverStep? step;
     var unavailable = false;
     try {
-      int? delay;
+      final current = machine.current ?? group.selected;
+      // build-112: the API (the outbound itself) and the local port (the apps' real path) at once
+      final portF = _portProbe();
+      var apiAnswered = true;
+      int? apiDelay;
       try {
-        // through the selector: exactly the path the apps' traffic takes now
         // a recheck after a miss waits longer: a tunnel busy with a big download can answer a probe
         // slowly, and three quick misses would switch away and cut that download (build-42)
-        delay = await api.delay(group.tag, url: testUrl, timeout: happProbeTimeout(machine.fails));
+        apiDelay = await api.delay(group.tag, url: testUrl, timeout: happProbeTimeout(machine.fails));
         _unavailableStreak = 0;
       } on HappClashUnavailable catch (e) {
-        // the core's API did not answer (restarting, or a key it was not started with): build-111,
-        // the server in use is probed through the local proxy port instead of nothing being learnt
+        // the core's API did not answer (restarting, or a key it was not started with)
+        apiAnswered = false;
         _unavailableStreak++;
         if (_unavailableStreak == 1 || _unavailableStreak % 10 == 0) {
           loggy.warning('failover: the core\'s API does not answer ($e), ${_unavailableStreak}x');
-        }
-        bool? viaPort;
-        try {
-          viaPort = await fallbackProbe?.call();
-        } catch (_) {
-          viaPort = null;
-        }
-        if (viaPort == null) {
-          unavailable = true;
-        } else {
-          delay = viaPort ? 1 : null;
+          HappCheckLog.add('failover', 'core API does not answer ($e), ${_unavailableStreak}x');
         }
       }
+      final viaPort = await portF;
+      final now = DateTime.now();
+      if (viaPort == true) path.onPortOk();
+      var judged = happJudgeProbe(
+        apiAnswered: apiAnswered,
+        apiDelay: apiDelay,
+        viaPort: viaPort,
+        portDistrusted: path.distrusted(now),
+        realTrafficFailing: _realTrafficFailing(now),
+      );
+      final mismatch = apiAnswered && (apiDelay ?? 0) > 0 && viaPort == false && judged.outcome == HappProbeOutcome.ok;
+      final firstMismatch = mismatch && !_mismatch;
+      _mismatch = mismatch;
+      if (firstMismatch) {
+        _log('[$current] answers the core API (${apiDelay}ms), the local port did not; the apps\' traffic shows no failures — kept');
+      }
+      if (judged.pathOnly) {
+        if (path.onPathOnly(current, now)) {
+          // the second server with the same picture: the phone's path, not the servers
+          _log('port path fails on several servers while the API passes: local DNS/routing problem, port not trusted for 10 min');
+          _note((
+            ru: 'Серверы отвечают, но трафик через VPN не идёт — похоже на DNS/сеть, сервер не меняю',
+            en: 'Servers answer, but traffic does not pass — looks like DNS/network, the server stays',
+          ));
+          judged = (outcome: HappProbeOutcome.ok, pathOnly: false);
+        } else {
+          _log('[$current] answers the core API (${apiDelay}ms) but NOT through the local port: counted as dead');
+        }
+      } else if (viaPort == true && !path.distrusted(now)) {
+        _note(null);
+      }
+      int? delay;
+      switch (judged.outcome) {
+        case HappProbeOutcome.unknown:
+          unavailable = true;
+        case HappProbeOutcome.ok:
+          delay = (apiDelay ?? 0) > 0 ? apiDelay : _lastPortMs;
+        case HappProbeOutcome.dead:
+          delay = null;
+      }
+      final line = 'probe [$current]: api=${apiAnswered ? (apiDelay ?? 'fail') : 'unavailable'} port=${viaPort ?? '-'} → ${judged.outcome.name} (fails ${machine.fails})';
+      if (judged.outcome != HappProbeOutcome.ok || _lastOutcome != HappProbeOutcome.ok) _log(line);
+      _lastOutcome = judged.outcome;
+      if (!unavailable) _record(current, delay);
       if (!unavailable && !_disposed && epoch == _epoch) {
         // the first miss: the candidates are made fresh meanwhile, so a switch needs no full probe
         if (backgroundChecks && delay == null && machine.fails == 0 && warm.due(DateTime.now(), every: const Duration(seconds: 90))) {
@@ -682,7 +885,22 @@ class HappFailoverRuntime with InfraLogger {
       // only when none of them passes its re-test is the whole subscription probed now
       final warmDelays = warm.fresh(now, exclude: {current, ...toTest.where((t) => machine.isBad(t, now))})
         ..removeWhere((t, _) => !toTest.contains(t));
+      // build-112: what the rows show (the newest measurement of each server, whoever made it) is
+      // the first source: a server the list shows alive is tried first, never ignored
+      final rowMeasures = _rowMeasures(group, now);
+      final rowAlive = happAliveByRows(
+        {for (final t in toTest) t: rowMeasures[t]},
+        exclude: {current},
+      );
+      final rowDelays = <String, int?>{for (final t in rowAlive) t: rowMeasures[t]!.ms};
+      _log(
+        '[$current] down; candidates ${toTest.length} (gemini mode: $geminiMode, blocked ${pools.blocked.length}); '
+        'alive by the list: ${rowAlive.take(5).map(happCleanName).join(', ')}${rowAlive.isEmpty ? 'none' : ''}; '
+        'warm: ${warmDelays.length}',
+      );
+      var allFailed = false;
       final rounds = <Future<Map<String, int?>> Function()>[
+        if (rowDelays.isNotEmpty) () async => rowDelays,
         if (warmDelays.isNotEmpty) () async => warmDelays,
         () async {
           final probed = await _probeMany([
@@ -690,11 +908,19 @@ class HappFailoverRuntime with InfraLogger {
               if (!machine.isBad(t, DateTime.now())) t,
           ]);
           warm.update(probed, DateTime.now());
-          // a candidate that did not answer waits a few minutes before it is tried again
-          machine.markBad([
-            for (final e in probed.entries)
-              if ((e.value ?? 0) <= 0) e.key,
-          ], DateTime.now());
+          allFailed = happAllProbesFailed(probed);
+          _log(
+            'probed ${probed.length}: ${probed.values.where((d) => (d ?? 0) > 0).length} answered'
+            '${allFailed ? ' — every probe failed at once: treated as a measurement failure' : ''}',
+          );
+          // a candidate that did not answer waits a few minutes before it is tried again; not when
+          // every one failed at once (that is the probe, not the servers)
+          if (!allFailed) {
+            machine.markBad([
+              for (final e in probed.entries)
+                if ((e.value ?? 0) <= 0) e.key,
+            ], DateTime.now());
+          }
           return probed;
         },
       ];
@@ -730,9 +956,22 @@ class HappFailoverRuntime with InfraLogger {
             );
             break;
           }
-          loggy.debug('failover: candidate [${candidate.tag}] failed its re-test');
-          machine.markBad([candidate.tag], DateTime.now());
+          _log('candidate [${candidate.tag}] failed its re-test through the core API');
+          if (!allFailed) machine.markBad([candidate.tag], DateTime.now());
           warm.drop(candidate.tag);
+        }
+      }
+      // build-112: the core's API said no to everything (or nothing could be re-tested), yet the
+      // server in use is dead: each candidate is tried for real — selected and probed through the
+      // local port — the ones the list shows alive first, then those whose address takes a TCP
+      // connection, then the rest
+      if (choice == null && !_disposed && epoch == _epoch && fallbackProbe != null && toTest.isNotEmpty) {
+        final order = await _trialOrder(toTest, rowAlive, details: byTag);
+        _log('no candidate confirmed by the core API; trying by switching: ${order.take(happTrialMax).map(happCleanName).join(', ')}');
+        final picked = await _trialBySwitching(group.tag, current, order.take(happTrialMax).toList(), epoch);
+        if (picked != null) {
+          choice = (tag: picked, protocolFallback: false);
+          geminiFallback = geminiMode && pools.gemini.isNotEmpty && !pools.gemini.contains(picked);
         }
       }
       done = true;
@@ -742,7 +981,15 @@ class HappFailoverRuntime with InfraLogger {
     _leave(token);
     // the user picked a server meanwhile: theirs stays
     if (_disposed || epoch != _epoch || machine.current != current) return;
-    loggy.info('failover: [$current] is down, moving to [${choice?.tag}] (another protocol: ${choice?.protocolFallback})');
+    _log('[$current] is down, moving to [${choice?.tag}] (another protocol: ${choice?.protocolFallback})');
+    if (choice == null) {
+      _note((
+        ru: 'Сервер не отвечает, рабочих замен не нашёл — проверю снова через 30 с',
+        en: 'Server not answering, found no working replacement — checking again in 30 s',
+      ));
+    } else {
+      _note(null);
+    }
     _apply(machine.onReplacement(done ? choice?.tag : null, now: DateTime.now()));
     if (choice == null) return;
     final isRu = happIsRu(ref);
@@ -776,6 +1023,74 @@ class HappFailoverRuntime with InfraLogger {
     );
   }
 
+  /// Each server's newest measurement, from the same data the rows show (build-112).
+  Map<String, HappMeasure?> _rowMeasures(OutboundGroup group, DateTime now) => happMeasuresOf(
+    group.items,
+    profileId: profileId,
+    gemini: ref.read(happGeminiCache),
+    probes: ref.read(happProbeStore),
+    now: now,
+  );
+
+  /// The order of the switch-and-probe trial: alive by the list, then a TCP connection to the
+  /// address (UDP protocols cannot be told that way: after those), then the rest.
+  Future<List<String>> _trialOrder(List<String> toTest, List<String> rowAlive, {required Map<String, HappServer> details}) async {
+    final rest = [for (final t in toTest) if (!rowAlive.contains(t)) t];
+    final tcp = <String, int>{};
+    await Future.wait([
+      for (final t in rest)
+        if (details[t] case HappServer(:final host?, :final port?) when !happIsUdpOnly(details[t]!.type))
+          happTcpReach(host, port).then((ms) {
+            if (ms != null) tcp[t] = ms;
+          }),
+    ]);
+    final byTcp = tcp.keys.toList()..sort((a, b) => tcp[a]!.compareTo(tcp[b]!));
+    if (tcp.isNotEmpty) _log('TCP to the address answered: ${byTcp.take(5).map((t) => '${happCleanName(t)} ${tcp[t]}ms').join(', ')}');
+    return [
+      ...rowAlive.where(toTest.contains),
+      ...byTcp,
+      for (final t in rest)
+        if (!tcp.containsKey(t)) t,
+    ];
+  }
+
+  /// Selects each of [order] in turn and probes it through the local port; the first that answers
+  /// is kept (null: none did, [current] is selected back).
+  Future<String?> _trialBySwitching(String groupTag, String current, List<String> order, int epoch) async {
+    final repo = ref.read(proxyRepositoryProvider);
+    var moved = false;
+    for (final tag in order) {
+      if (_disposed || epoch != _epoch) return null;
+      _ourSwitch = tag;
+      _ourSwitchUntil = DateTime.now().add(ownSwitchGrace);
+      bool ok;
+      try {
+        ok = (await repo.selectProxy(groupTag, tag).run()).isRight();
+      } catch (_) {
+        ok = false;
+      }
+      if (!ok) {
+        _log('trial: the core refused to select [$tag]');
+        continue;
+      }
+      moved = true;
+      await Future<void>.delayed(trialSettle);
+      final viaPort = await _portProbe();
+      _log('trial: [$tag] through the local port → ${viaPort ?? 'unknown'}');
+      if (viaPort != null) _record(tag, viaPort ? _lastPortMs : null);
+      if (viaPort == true) return tag;
+    }
+    if (moved && !_disposed && epoch == _epoch) {
+      _ourSwitch = current;
+      _ourSwitchUntil = DateTime.now().add(ownSwitchGrace);
+      try {
+        await repo.selectProxy(groupTag, current).run();
+      } catch (_) {}
+      _log('trial: nothing answered, [$current] selected back');
+    }
+    return null;
+  }
+
   /// A probe of each of [tags], six at a time.
   Future<Map<String, int?>> _probeMany(List<String> tags) async {
     final out = <String, int?>{};
@@ -788,6 +1103,7 @@ class HappFailoverRuntime with InfraLogger {
         } on HappClashUnavailable {
           out[tag] = null;
         }
+        _record(tag, out[tag]);
       }
     }
 
@@ -811,6 +1127,7 @@ class HappFailoverRuntime with InfraLogger {
     } catch (e, st) {
       loggy.warning('failover: selecting [$tag] failed', e, st);
     }
+    _log('select [$tag] → ${ok ? 'ok' : 'REFUSED by the core'}');
     if (ok || _disposed || epoch != _epoch || _ourSwitch != tag) return;
     // the core said no: the old server is still the one in use
     loggy.warning('failover: the core refused [$tag], [$previous] stays');
@@ -835,5 +1152,29 @@ String? happLivenessNote(HappLiveness level, {required bool isRu}) => switch (le
 /// must work, before anything switches).
 Duration happProbeTimeout(int fails) => fails > 0 ? const Duration(seconds: 3) : const Duration(seconds: 4);
 
-/// A candidate's re-test right before the switch, and each background probe.
-const happCandidateTimeout = Duration(seconds: 3);
+/// A candidate's re-test right before the switch, and each background probe (build-112: 5 s; 3 s
+/// cut off Hysteria2/gRPC servers whose first handshake is slow).
+const happCandidateTimeout = Duration(seconds: 5);
+
+/// Candidates tried by switching to them when the core's API confirms none (build-112).
+const happTrialMax = 4;
+
+/// Protocols a TCP connection to the address says nothing about.
+bool happIsUdpOnly(String type) {
+  final t = type.toLowerCase();
+  return t == 'hysteria' || t == 'hysteria2' || t == 'tuic' || t == 'wireguard' || t == 'awg';
+}
+
+/// A plain TCP connection to [host]:[port] from the app (outside the tunnel): the time it took, or
+/// null when it was refused or timed out.
+Future<int?> happTcpReach(String host, int port, {Duration timeout = const Duration(seconds: 2)}) async {
+  final watch = Stopwatch()..start();
+  try {
+    final socket = await Socket.connect(host, port, timeout: timeout);
+    socket.destroy();
+    final ms = watch.elapsedMilliseconds;
+    return ms > 0 ? ms : 1;
+  } catch (_) {
+    return null;
+  }
+}

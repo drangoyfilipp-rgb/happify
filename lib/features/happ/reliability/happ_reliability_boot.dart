@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// At start, before the first connection:
@@ -8,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// - a user who had turned the old «Менять нерабочий сервер» off keeps «Автопереключение при
 ///   сбое» off.
 Future<void> happReliabilityBoot(SharedPreferences prefs) async {
+  HappCheckLog.attach(prefs);
   if ((prefs.getString('happify_clash_secret') ?? '').isEmpty) {
     const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     final random = Random.secure();
