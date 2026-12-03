@@ -83,9 +83,9 @@ void main() {
     });
   });
 
-  test('happProbeTimeout: longer for a recheck', () {
-    expect(happProbeTimeout(0), const Duration(seconds: 5));
-    expect(happProbeTimeout(1), const Duration(seconds: 10));
-    expect(happProbeTimeout(2), const Duration(seconds: 10));
+  test('happProbeTimeout (build-110): 4 s, 3 s for the quick rechecks', () {
+    expect(happProbeTimeout(0), const Duration(seconds: 4));
+    expect(happProbeTimeout(1), const Duration(seconds: 3));
+    expect(happProbeTimeout(2), const Duration(seconds: 3));
   });
 }

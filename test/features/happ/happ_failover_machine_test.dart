@@ -13,17 +13,19 @@ class Sim {
 
   HappFailoverStep probe(bool ok) => m.onProbe(ok: ok, now: now);
 
-  /// Three failed probes ten seconds apart, as the runtime schedules them.
+  /// Failed probes, each recheck as soon as the machine asks for it (build-110: 2 misses, 2.5 s
+  /// apart), until it checks the direct internet.
   HappFailoverStep failThreeTimes() {
     HappFailoverStep? step;
-    for (var i = 0; i < 3; i++) {
+    for (var i = 0; i < m.timing.failuresToAct; i++) {
       step = probe(false);
-      if (i < 2) {
-        expect(step.probeIn, const Duration(seconds: 10), reason: 'a failure is checked again after 10 s');
+      if (i < m.timing.failuresToAct - 1) {
+        expect(step.probeIn, m.timing.recheck, reason: 'a failure is checked again at once (2.5 s)');
         wait(step.probeIn!);
       }
     }
-    return step!;
+    expect(step!.checkDirect, isTrue);
+    return step;
   }
 
   HappFailoverStep? apply(HappFailoverStep? step) {
@@ -49,17 +51,15 @@ void main() {
       expect(s.m.current, 'Прага');
     });
 
-    test('two failures then a success never switch; the count starts over', () {
+    test('one failure then a success never switches; the count starts over', () {
       final s = Sim();
       s.m.start(current: 'Прага', currentIsGroup: false);
-      s.probe(false);
-      s.wait(const Duration(seconds: 10));
       expect(s.probe(false).level, HappLiveness.warn);
-      s.wait(const Duration(seconds: 10));
+      s.wait(s.m.timing.recheck);
       s.probe(true);
-      s.wait(const Duration(seconds: 60));
+      s.wait(s.m.timing.periodic);
       final step = s.probe(false);
-      expect(step.level, HappLiveness.warn, reason: 'one new failure, not the third');
+      expect(step.level, HappLiveness.warn, reason: 'one new failure, not the second in a row');
       expect(step.checkDirect, isFalse);
     });
 
@@ -281,16 +281,16 @@ void main() {
     test('screen off stops the periodic probe; screen on brings an early one', () {
       final s = Sim();
       s.m.start(current: 'Прага', currentIsGroup: false);
-      expect(s.probe(true).probeIn, const Duration(seconds: 60));
+      expect(s.probe(true).probeIn, const Duration(seconds: 30));
       final off = s.m.onScreen(on: false, now: s.now)!;
       expect(off.probeIn, isNull);
       s.wait(const Duration(seconds: 1));
       expect(s.probe(true).probeIn, isNull, reason: 'no periodic probe with the screen off');
       s.wait(const Duration(minutes: 10));
       expect(s.m.onScreen(on: true, now: s.now)?.probeIn, const Duration(seconds: 1));
-      // a failure with the screen off still gets its 10 s rechecks
+      // a failure with the screen off still gets its quick recheck
       s.m.onScreen(on: false, now: s.now);
-      expect(s.probe(false).probeIn, const Duration(seconds: 10));
+      expect(s.probe(false).probeIn, const Duration(milliseconds: 2500));
       expect(s.m.onScreen(on: true, now: s.now), isNull, reason: 'the recheck keeps its time');
     });
 
@@ -330,7 +330,7 @@ void main() {
       final s = Sim();
       s.m.start(current: 'Прага', currentIsGroup: false);
       final step = s.m.coreSelected('Хельсинки', isGroup: false, now: s.now)!;
-      expect(step.probeIn, const Duration(seconds: 5));
+      expect(step.probeIn, const Duration(seconds: 3));
       expect(s.m.current, 'Хельсинки');
       expect(s.m.preferred, 'Прага');
       expect(s.m.autoSince, s.now);
@@ -350,7 +350,7 @@ void main() {
       expect(s.m.current, 'Прага');
       expect(s.m.onPreferred, isTrue);
       expect(s.m.autoSince, isNull);
-      expect(back.probeIn, const Duration(seconds: 10));
+      expect(back.probeIn, const Duration(milliseconds: 2500));
       expect(back.level, HappLiveness.warn);
     });
 
@@ -452,6 +452,108 @@ void main() {
       for (var i = 0; i < 10; i++) {
         expect(b.add(t.add(Duration(seconds: i * 6)), 'h$i'), isFalse);
       }
+    });
+  });
+
+  group('build-110: fast detection', () {
+    test('the timings: probe every 30 s, a miss rechecked in 2.5 s, two misses act; 4 s / 3 s timeouts', () {
+      const t = HappFailoverTiming();
+      expect(t.periodic, const Duration(seconds: 30));
+      expect(t.recheck, const Duration(milliseconds: 2500));
+      expect(t.failuresToAct, 2);
+      expect(t.verifySwitch, const Duration(seconds: 3));
+      expect(t.passiveMinGap, const Duration(seconds: 8));
+      expect(t.networkSettle, const Duration(seconds: 2));
+    });
+
+    test('a dead server is replaced within ~15 s of the first failed probe', () {
+      // the worst case of each step: a probe that times out (4 s), the recheck 2.5 s later that
+      // times out (3 s), the direct check (3 s), one re-test of a pre-verified candidate (3 s)
+      final s = Sim();
+      s.m.start(current: 'Прага', currentIsGroup: false);
+      final t0 = s.now;
+      s.wait(const Duration(seconds: 4));
+      final first = s.probe(false);
+      expect(first.checkDirect, isFalse, reason: 'one miss is a blip until rechecked');
+      s.wait(first.probeIn! + const Duration(seconds: 3));
+      final second = s.probe(false);
+      expect(second.checkDirect, isTrue);
+      s.wait(const Duration(seconds: 3));
+      final direct = s.m.onDirect(ok: true, now: s.now);
+      expect(direct.pickReplacement, isTrue);
+      s.wait(const Duration(seconds: 3));
+      final sw = s.m.onReplacement('Хельсинки', now: s.now);
+      expect(sw.switchTo, 'Хельсинки');
+      expect(s.now.difference(t0), lessThanOrEqualTo(const Duration(seconds: 16)));
+    });
+
+    test('a blip: a miss then an answer 2.5 s later never switches', () {
+      final s = Sim();
+      s.m.start(current: 'Прага', currentIsGroup: false);
+      s.wait(s.probe(false).probeIn!);
+      final ok = s.probe(true);
+      expect(ok.level, HappLiveness.ok);
+      expect(s.m.current, 'Прага');
+    });
+
+    test('two misses but no direct internet: nothing switched', () {
+      final s = Sim();
+      s.m.start(current: 'Прага', currentIsGroup: false);
+      s.failThreeTimes();
+      expect(s.m.onDirect(ok: false, now: s.now).pickReplacement, isFalse);
+      expect(s.m.current, 'Прага');
+    });
+
+    test('trouble (network change, app back) brings a probe within 2 s, never during a check', () {
+      final s = Sim();
+      s.m.start(current: 'Прага', currentIsGroup: false);
+      s.probe(true);
+      expect(s.m.onTrouble(now: s.now)?.probeIn, const Duration(seconds: 2));
+      expect(s.m.onTrouble(now: s.now, after: const Duration(milliseconds: 500))?.probeIn, const Duration(milliseconds: 500));
+      s.probe(false);
+      expect(s.m.onTrouble(now: s.now), isNull, reason: 'the recheck is already scheduled');
+    });
+  });
+
+  group('build-110: the warm list', () {
+    final t0 = DateTime(2026, 12, 3, 19);
+
+    test('fastest first; dead and stale ones out; a dead candidate dropped', () {
+      final w = HappWarmList();
+      w.update({'a': 300, 'b': 80, 'c': null, 'd': 150}, t0);
+      expect(w.ranked(t0), ['b', 'd', 'a']);
+      expect(w.ranked(t0, exclude: {'b'}), ['d', 'a']);
+      w.drop('d');
+      expect(w.ranked(t0), ['b', 'a']);
+      expect(w.ranked(t0.add(const Duration(minutes: 7))), isEmpty, reason: 'answers older than 6 min do not count');
+      w.update({'b': null}, t0.add(const Duration(minutes: 1)));
+      expect(w.ranked(t0.add(const Duration(minutes: 1))), ['a']);
+    });
+
+    test('refreshed every 3 minutes', () {
+      final w = HappWarmList();
+      expect(w.due(t0), isTrue);
+      w.update({'a': 100}, t0);
+      expect(w.due(t0.add(const Duration(minutes: 2))), isFalse);
+      expect(w.due(t0.add(const Duration(minutes: 3))), isTrue);
+      expect(w.fresh(t0), {'a': 100});
+    });
+
+    test('in the Gemini mode the warm list feeds the Gemini-first order; blocked never chosen', () {
+      final w = HappWarmList()..update({'gem': 200, 'other': 50, 'blocked': 10}, t0);
+      final servers = <HappFailoverServer>[
+        (tag: 'cur', family: 'vless', country: null),
+        (tag: 'gem', family: 'vless', country: null),
+        (tag: 'other', family: 'vless', country: null),
+        (tag: 'blocked', family: 'vless', country: null),
+      ];
+      final ranked = happRankReplacements(
+        current: 'cur',
+        servers: servers,
+        delays: w.fresh(t0),
+        exclude: {'other', 'blocked'},
+      );
+      expect(ranked.map((c) => c.tag), ['gem']);
     });
   });
 }

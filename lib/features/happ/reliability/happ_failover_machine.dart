@@ -52,11 +52,14 @@ enum HappLiveness {
 
 class HappFailoverTiming {
   const HappFailoverTiming({
-    this.periodic = const Duration(seconds: 60),
-    this.recheck = const Duration(seconds: 10),
+    // Build-110: a dead server is found and replaced within ~10–15 s of the first failed probe:
+    // rechecked every 2.5 s (3 s timeout), two misses in a row + the direct internet working ⇒ the
+    // switch, to a candidate verified in the background beforehand (HappWarmList)
+    this.periodic = const Duration(seconds: 30),
+    this.recheck = const Duration(milliseconds: 2500),
     this.afterConnect = const Duration(seconds: 5),
-    this.verifySwitch = const Duration(seconds: 5),
-    this.failuresToAct = 3,
+    this.verifySwitch = const Duration(seconds: 3),
+    this.failuresToAct = 2,
     this.okToReturn = 2,
     this.returnHoldBase = const Duration(minutes: 2),
     this.returnHoldMax = const Duration(minutes: 30),
@@ -65,9 +68,10 @@ class HappFailoverTiming {
     this.noInternetRecheck = const Duration(seconds: 30),
     this.allDeadRecheck = const Duration(seconds: 30),
     this.badServerFor = const Duration(minutes: 5),
-    this.passiveMinGap = const Duration(seconds: 15),
+    this.passiveMinGap = const Duration(seconds: 8),
     this.groupRefreshGap = const Duration(seconds: 60),
-    this.screenOnStale = const Duration(seconds: 30),
+    this.screenOnStale = const Duration(seconds: 15),
+    this.networkSettle = const Duration(seconds: 2),
     this.verifyRecheck = const Duration(seconds: 3),
     this.verifyFailures = 2,
     this.maxHops = 3,
@@ -89,6 +93,9 @@ class HappFailoverTiming {
   final Duration passiveMinGap;
   final Duration groupRefreshGap;
   final Duration screenOnStale;
+
+  /// A network change (Wi-Fi ⇄ mobile): probed this soon after, once the new route is up.
+  final Duration networkSettle;
 
   /// After a switch made by the failover: how soon a failed verification is repeated, and how many
   /// failures in a row make the new server count as dead (then the next one is tried).
@@ -430,6 +437,13 @@ class HappFailoverMachine {
     return HappFailoverStep(level: level, probeIn: left.isNegative ? Duration.zero : left);
   }
 
+  /// The network changed (Wi-Fi ⇄ mobile data) or the app came back: the server in use is probed
+  /// soon. Null while a switch is under way or a check already runs.
+  HappFailoverStep? onTrouble({required DateTime now, Duration? after}) {
+    if (level == HappLiveness.switching || fails > 0) return null;
+    return HappFailoverStep(level: level, probeIn: after ?? timing.networkSettle);
+  }
+
   /// Whether [tag] failed recently.
   bool isBad(String tag, DateTime now) {
     final until = badUntil[tag];
@@ -554,4 +568,51 @@ class HappFailureBurst {
   }
 
   void clear() => _recent.clear();
+}
+
+
+/// The servers verified alive in the background while connected, best first: a dead server is
+/// replaced from here at once (one quick re-test), not after probing the whole subscription.
+class HappWarmList {
+  HappWarmList({this.maxAge = const Duration(minutes: 6)});
+
+  /// How long a verified answer counts.
+  final Duration maxAge;
+
+  final _delays = <String, ({int delay, DateTime at})>{};
+  DateTime? refreshedAt;
+
+  /// The answers of a background round: [delays] null for no answer (the server leaves the list).
+  void update(Map<String, int?> delays, DateTime now) {
+    for (final e in delays.entries) {
+      final d = e.value;
+      if (d == null || d <= 0) {
+        _delays.remove(e.key);
+      } else {
+        _delays[e.key] = (delay: d, at: now);
+      }
+    }
+    refreshedAt = now;
+  }
+
+  /// A server found dead (failed its re-test, or the one that just died).
+  void drop(String tag) => _delays.remove(tag);
+
+  /// Whether a background round is due: never ran, or older than [every].
+  bool due(DateTime now, {Duration every = const Duration(minutes: 3)}) {
+    final at = refreshedAt;
+    return at == null || now.difference(at) >= every;
+  }
+
+  /// The delays still fresh, for the ranking (as the probes of a fresh round would give them).
+  Map<String, int?> fresh(DateTime now, {Set<String> exclude = const {}}) => {
+    for (final e in _delays.entries)
+      if (!exclude.contains(e.key) && now.difference(e.value.at) <= maxAge) e.key: e.value.delay,
+  };
+
+  /// The fresh ones, fastest first.
+  List<String> ranked(DateTime now, {Set<String> exclude = const {}}) {
+    final f = fresh(now, exclude: exclude).entries.toList()..sort((a, b) => a.value!.compareTo(b.value!));
+    return [for (final e in f) e.key];
+  }
 }

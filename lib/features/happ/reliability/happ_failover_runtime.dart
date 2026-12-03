@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
@@ -78,7 +79,10 @@ final happFailoverRuntimeProvider = Provider<void>((ref) {
   );
   // after this build: the runtime changes other providers, which no provider may do while it builds
   Future.microtask(runtime.start);
+  // the app back in the foreground: a sign to look (build-110)
+  final resume = AppLifecycleListener(onResume: runtime.onResume);
   ref.onDispose(() {
+    resume.dispose();
     runtime.dispose();
     idle();
   });
@@ -97,7 +101,11 @@ class HappFailoverRuntime with InfraLogger {
     @visibleForTesting Future<bool> Function()? isScreenOn,
     @visibleForTesting this.busyRetry = const Duration(seconds: 3),
     @visibleForTesting this.ownSwitchGrace = const Duration(seconds: 15),
-  }) : machine = HappFailoverMachine(timing: timing, autoSwitch: ref.read(happFailoverPref)),
+    @visibleForTesting Future<bool> Function()? onMobileData,
+    @visibleForTesting this.warmEvery = const Duration(minutes: 3),
+    @visibleForTesting this.backgroundChecks = true,
+  }) : _onMobileData = onMobileData,
+       machine = HappFailoverMachine(timing: timing, autoSwitch: ref.read(happFailoverPref)),
        _screenEvents = screenEvents,
        _isScreenOn = isScreenOn;
 
@@ -109,6 +117,12 @@ class HappFailoverRuntime with InfraLogger {
   /// A probe that comes while another check runs waits this long and tries again.
   final Duration busyRetry;
 
+  /// How often the alive servers are verified in the background while connected and the screen on.
+  final Duration warmEvery;
+
+  /// The background round and the network watch (off in tests that count the probes).
+  final bool backgroundChecks;
+
   /// How long the core may keep reporting the old server after this runtime switched: it reports
   /// the old one for 2–3 s, which is neither the user nor a change.
   final Duration ownSwitchGrace;
@@ -118,6 +132,16 @@ class HappFailoverRuntime with InfraLogger {
 
   final HappFailoverMachine machine;
   final burst = HappFailureBurst();
+
+  /// The servers verified alive in the background, for an instant switch (build-110).
+  final warm = HappWarmList();
+  Timer? _warmTimer;
+  Timer? _networkTimer;
+  bool? _mobile;
+  bool _warming = false;
+
+  /// Asks whether the phone is on mobile data now (a network change is a reason to probe).
+  final Future<bool> Function()? _onMobileData;
   Timer? _timer;
   bool _disposed = false;
   bool _started = false;
@@ -167,11 +191,81 @@ class HappFailoverRuntime with InfraLogger {
         if (!_disposed) machine.screenOn = on;
       }),
     );
+    if (!backgroundChecks) return;
+    // the alive servers, verified ahead of need: soon after connecting, then every few minutes
+    _warmTimer = Timer.periodic(warmEvery, (_) {
+      if (machine.screenOn) unawaited(refreshWarm());
+    });
+    Timer(const Duration(seconds: 20), () {
+      if (!_disposed) unawaited(refreshWarm());
+    });
+    // Wi-Fi ⇄ mobile data: the route changed, the server in use is probed at once
+    _networkTimer = Timer.periodic(const Duration(seconds: 15), (_) => unawaited(_checkNetwork()));
+  }
+
+  Future<void> _checkNetwork() async {
+    if (_disposed) return;
+    bool mobile;
+    try {
+      mobile = await (_onMobileData ?? HappPlatform.onMobileData)();
+    } catch (_) {
+      return;
+    }
+    if (_disposed) return;
+    final was = _mobile;
+    _mobile = mobile;
+    if (was != null && was != mobile) onTrouble();
+  }
+
+  /// A sign of trouble from outside (the network changed, the app came back): probe soon.
+  void onTrouble({Duration? after}) {
+    if (_disposed) return;
+    _apply(machine.onTrouble(now: DateTime.now(), after: after));
+  }
+
+  /// The app came back to the foreground: probe at once when the last probe is not fresh.
+  void onResume() {
+    if (_disposed) return;
+    final last = machine.lastProbeAt;
+    if (last == null || DateTime.now().difference(last) >= machine.timing.screenOnStale) {
+      onTrouble(after: const Duration(milliseconds: 500));
+    }
+  }
+
+  /// One background round over the subscription's servers (six at a time, 3 s each), the server in
+  /// use and the ones that failed recently left out; in the Gemini mode the blocked ones too.
+  @visibleForTesting
+  Future<void> refreshWarm() async {
+    final group = _group;
+    if (_disposed || _warming || group == null) return;
+    _warming = true;
+    try {
+      final now = DateTime.now();
+      final geminiMode = ref.read(HappifyPrefs.geminiMode);
+      final tags = [
+        for (final p in group.items)
+          if (!p.isGroup && p.isVisible && p.tag != machine.current && !machine.isBad(p.tag, now)) p.tag,
+      ];
+      final blocked = geminiMode
+          ? happGeminiPools(ref.read(happGeminiCache), profileId, tags, now).blocked
+          : const <String>{};
+      final delays = await _probeMany([
+        for (final t in tags)
+          if (!blocked.contains(t)) t,
+      ]);
+      if (!_disposed) warm.update(delays, DateTime.now());
+    } catch (e) {
+      loggy.debug('failover: background check failed: $e');
+    } finally {
+      _warming = false;
+    }
   }
 
   void dispose() {
     _disposed = true;
     _timer?.cancel();
+    _warmTimer?.cancel();
+    _networkTimer?.cancel();
     for (final s in _subs) {
       unawaited(s.cancel());
     }
@@ -340,6 +434,10 @@ class HappFailoverRuntime with InfraLogger {
         unavailable = true;
       }
       if (!unavailable && !_disposed && epoch == _epoch) {
+        // the first miss: the candidates are made fresh meanwhile, so a switch needs no full probe
+        if (backgroundChecks && delay == null && machine.fails == 0 && warm.due(DateTime.now(), every: const Duration(seconds: 90))) {
+          unawaited(refreshWarm());
+        }
         final probed = machine.onProbe(ok: delay != null, now: DateTime.now());
         step = probed;
         final pref = machine.preferred;
@@ -378,27 +476,39 @@ class HappFailoverRuntime with InfraLogger {
   }
 
   Future<bool> _directWorks() async {
-    for (final url in [testUrl, 'https://ya.ru']) {
+    // both at once, 3 s each (build-110): the first that answers settles it
+    Future<bool> one(String url) async {
       try {
         // the core's own direct way out: protected from the tunnel, so it works even with
         // «Блокировать соединения без VPN» on (the app itself is cut off then)
-        if (await api.delay(happCoreDirectTag, url: url) != null) return true;
+        return await api.delay(happCoreDirectTag, url: url, timeout: happCandidateTimeout) != null;
       } on HappClashUnavailable {
-        if (await _directFromApp(url)) return true;
+        return _directFromApp(url);
       }
-      if (_disposed) return false;
     }
-    return false;
+
+    final done = Completer<bool>();
+    var left = 2;
+    for (final url in [testUrl, 'https://ya.ru']) {
+      unawaited(
+        one(url).catchError((Object _) => false).then((ok) {
+          left--;
+          if (ok && !done.isCompleted) done.complete(true);
+          if (left == 0 && !done.isCompleted) done.complete(false);
+        }),
+      );
+    }
+    return done.future;
   }
 
   /// The app's own request: it is outside the tunnel (Happify excludes itself from the VPN).
   Future<bool> _directFromApp(String url) async {
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 5)
+      ..connectionTimeout = const Duration(seconds: 3)
       ..findProxy = (_) => 'DIRECT';
     try {
       final request = await client.headUrl(Uri.parse(url));
-      final response = await request.close().timeout(const Duration(seconds: 6));
+      final response = await request.close().timeout(const Duration(seconds: 3));
       await response.drain<void>();
       return true;
     } catch (_) {
@@ -466,43 +576,62 @@ class HappFailoverRuntime with InfraLogger {
         for (final s in servers)
           if (s.tag != current && !machine.isBad(s.tag, now) && !(geminiMode && pools.blocked.contains(s.tag))) s.tag,
       ];
-      final delays = await _probeMany(toTest);
-      // a candidate that did not answer waits a few minutes before it is tried again
-      machine.markBad([
-        for (final t in toTest)
-          if ((delays[t] ?? 0) <= 0) t,
-      ], DateTime.now());
-      // the best ones, each re-tested twice right before the switch: one answer a few seconds ago
-      // is not enough (that is how the failover used to land on a dead server)
-      final order = happGeminiFailoverOrder(
-        geminiMode: geminiMode,
-        current: current,
-        servers: servers,
-        delays: delays,
-        pools: pools,
-      );
-      final primaryTags = {for (final c in order.primary) c.tag};
-      for (final candidate in [...order.primary, ...order.fallback]) {
-        if (_disposed || epoch != _epoch) break;
-        final retests = <int?>[];
-        for (var i = 0; i < 2; i++) {
+      // build-110: the servers verified alive in the background first (the switch is near instant);
+      // only when none of them passes its re-test is the whole subscription probed now
+      final warmDelays = warm.fresh(now, exclude: {current, ...toTest.where((t) => machine.isBad(t, now))})
+        ..removeWhere((t, _) => !toTest.contains(t));
+      final rounds = <Future<Map<String, int?>> Function()>[
+        if (warmDelays.isNotEmpty) () async => warmDelays,
+        () async {
+          final probed = await _probeMany([
+            for (final t in toTest)
+              if (!machine.isBad(t, DateTime.now())) t,
+          ]);
+          warm.update(probed, DateTime.now());
+          // a candidate that did not answer waits a few minutes before it is tried again
+          machine.markBad([
+            for (final e in probed.entries)
+              if ((e.value ?? 0) <= 0) e.key,
+          ], DateTime.now());
+          return probed;
+        },
+      ];
+      for (final round in rounds) {
+        if (_disposed || epoch != _epoch || choice != null) break;
+        final delays = await round();
+        final order = happGeminiFailoverOrder(
+          geminiMode: geminiMode,
+          current: current,
+          servers: servers,
+          delays: delays,
+          pools: pools,
+        );
+        final primaryTags = {for (final c in order.primary) c.tag};
+        // the best ones, each re-tested right before the switch: an answer from minutes ago is not
+        // enough (that is how the failover used to land on a dead server)
+        for (final candidate in [...order.primary, ...order.fallback]) {
+          if (_disposed || epoch != _epoch) break;
           int? d;
           try {
-            d = await api.delay(candidate.tag, url: testUrl, timeout: const Duration(seconds: 4));
+            d = await api.delay(candidate.tag, url: testUrl, timeout: happCandidateTimeout);
           } on HappClashUnavailable {
             d = null;
           }
-          retests.add(d);
-          if (d == null) break;
+          if (happCandidateConfirmed([d])) {
+            choice = candidate;
+            // a notice only when Gemini servers were known and none of them is alive
+            geminiFallback = happGeminiFellBack(
+              geminiMode: geminiMode,
+              pools: pools,
+              chosen: candidate.tag,
+              primary: primaryTags,
+            );
+            break;
+          }
+          loggy.debug('failover: candidate [${candidate.tag}] failed its re-test');
+          machine.markBad([candidate.tag], DateTime.now());
+          warm.drop(candidate.tag);
         }
-        if (happCandidateConfirmed(retests)) {
-          choice = candidate;
-          // a notice only when Gemini servers were known and none of them is alive
-          geminiFallback = happGeminiFellBack(geminiMode: geminiMode, pools: pools, chosen: candidate.tag, primary: primaryTags);
-          break;
-        }
-        loggy.debug('failover: candidate [${candidate.tag}] failed its re-test');
-        machine.markBad([candidate.tag], DateTime.now());
       }
       done = true;
     } catch (e, st) {
@@ -553,7 +682,7 @@ class HappFailoverRuntime with InfraLogger {
       while (next < tags.length && !_disposed) {
         final tag = tags[next++];
         try {
-          out[tag] = await api.delay(tag, url: testUrl, timeout: const Duration(seconds: 4));
+          out[tag] = await api.delay(tag, url: testUrl, timeout: happCandidateTimeout);
         } on HappClashUnavailable {
           out[tag] = null;
         }
@@ -590,5 +719,10 @@ class HappFailoverRuntime with InfraLogger {
   }
 }
 
-/// How long a liveness probe waits: 5 s, 10 s for a recheck after [fails] missed ones.
-Duration happProbeTimeout(int fails) => fails > 0 ? const Duration(seconds: 10) : const Duration(seconds: 5);
+/// How long a liveness probe waits: 4 s, 3 s for the quick rechecks after a miss (build-110: a dead
+/// server is found within seconds; two misses in a row are still needed, and the direct internet
+/// must work, before anything switches).
+Duration happProbeTimeout(int fails) => fails > 0 ? const Duration(seconds: 3) : const Duration(seconds: 4);
+
+/// A candidate's re-test right before the switch, and each background probe.
+const happCandidateTimeout = Duration(seconds: 3);

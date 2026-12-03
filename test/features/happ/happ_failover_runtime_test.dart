@@ -62,6 +62,16 @@ class _Notifications extends InAppNotificationController {
   void showErrorToast(String message) {}
 }
 
+/// The pace before build-110 (a probe a minute, three misses 10 s apart).
+const _legacy = HappFailoverTiming(
+  periodic: Duration(seconds: 60),
+  recheck: Duration(seconds: 10),
+  verifySwitch: Duration(seconds: 5),
+  failuresToAct: 3,
+  passiveMinGap: Duration(seconds: 15),
+  screenOnStale: Duration(seconds: 30),
+);
+
 const _prague = 'Прага';
 const _helsinki = 'Хельсинки';
 const _stockholm = 'Стокгольм';
@@ -82,7 +92,13 @@ void main() {
   late StreamController<bool> screen;
 
   /// Connected with [selected] in the core and [saved] the user's last pick in this profile.
-  Future<void> connect(WidgetTester tester, {required String selected, String? saved, bool screenOn = true}) async {
+  Future<void> connect(
+    WidgetTester tester, {
+    required String selected,
+    String? saved,
+    bool screenOn = true,
+    bool fast = false,
+  }) async {
     SharedPreferences.setMockInitialValues({
       'haptic_feedback': false,
       if (saved != null) happLastServerKey('p'): saved,
@@ -109,6 +125,11 @@ void main() {
         testUrl: 'https://test/204',
         screenEvents: screen.stream,
         isScreenOn: () async => screenOn,
+        // the logic tests below keep the build-105 pace they were written for; [fast]: build-110's
+        timing: fast ? const HappFailoverTiming() : _legacy,
+        // counted probes only: the background round has its own test
+        backgroundChecks: fast,
+        onMobileData: () async => false,
       );
       ref.onDispose(r.dispose);
       return r;
@@ -210,7 +231,7 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
     await tester.pump(const Duration(seconds: 10));
     await tester.pump(const Duration(seconds: 10));
-    expect(api.count(happCoreDirectTag), 1, reason: "the core's direct outbound, by its real tag");
+    expect(api.count(happCoreDirectTag), 2, reason: "the core's direct outbound, by its real tag, two sites at once");
     expect(api.calls, isNot(contains('direct')));
     // the user picks a server meanwhile: its check is due in 5 s, while the direct check still runs
     api.hold.remove(happMainSelectorTag);
@@ -258,5 +279,33 @@ void main() {
     expect(prefs.getString(happLastServerKey('p')), _prague);
     await happSaveUserPick(prefs, null, HappUserPick(happMainSelectorTag, _helsinki));
     expect(prefs.getString(happLastServerKey('p')), _prague);
+  });
+
+  testWidgets('build-110: a dead server is replaced within seconds, by a server verified beforehand', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, fast: true);
+    // the background round, 20 s after connecting: the other servers verified alive
+    await tester.pump(const Duration(seconds: 20));
+    await tester.pump();
+    expect(api.count(_helsinki), 1);
+    expect(api.count(_stockholm), 1);
+    expect(runtime.warm.ranked(DateTime.now()), isNotEmpty);
+    // Прага dies: every probe through the selector goes unanswered
+    api.hold[happMainSelectorTag] = Completer<int?>()..complete(null);
+    final before = repository.selects.length;
+    // the periodic probe (5 s after connecting, then every 30 s: at 35 s) misses, the recheck
+    // 2.5 s later misses, the internet works
+    await tester.pump(const Duration(seconds: 15));
+    await tester.pump();
+    expect(runtime.machine.fails, 1);
+    expect(runtime.machine.level, HappLiveness.warn);
+    await tester.pump(const Duration(milliseconds: 2500));
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(repository.selects.length, before + 1, reason: 'switched right after the second miss');
+    expect(repository.selects.last, isNot(_prague));
+    final chosen = repository.selects.last;
+    expect(api.count(chosen), 2, reason: 'one background probe and one re-test: no full round at switch time');
+    await disconnect(tester);
   });
 }
