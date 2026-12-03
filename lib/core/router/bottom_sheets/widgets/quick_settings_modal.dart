@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/features/chain/overview/chain_quick_settings.dart';
 import 'package:hiddify/features/chain/overview/chain_quick_toggles.dart';
+import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/happ/happify_routing.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
@@ -51,6 +52,9 @@ class QuickSettingsModal extends HookConsumerWidget {
             const LanSharingPreferenceWidget(showLeading: false),
             const Divider(height: 2, thickness: 2),
             ],
+            // Happify: «Обычный | Gemini» — the failover and the auto-pick only among Gemini servers
+            const HappGeminiModeSwitch(),
+            const Divider(height: 2, thickness: 2),
             // Happify: the routing profile and "Keep VPN on" are a tap away, whatever the main screen does
             const HappifyRoutingQuickTile(),
             SwitchListTile.adaptive(

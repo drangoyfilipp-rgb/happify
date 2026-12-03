@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
@@ -19,24 +20,34 @@ import 'package:hiddify/features/settings/data/config_option_data_providers.dart
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcommon/common.pb.dart';
 import 'package:hiddify/hiddifycore/generated/v2/hcore/hcore.pb.dart';
+import 'package:hiddify/hiddifycore/grpc_stream_cancel.dart';
 import 'package:hiddify/hiddifycore/hiddify_core_service_provider.dart';
 import 'package:hiddify/singbox/model/singbox_config_option.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 // «Лучшие для Gemini»: every server of a subscription tested THROUGH that server for Gemini — the
-// web app, the Android app's API — and for its ping (the median of 3). Google decides by the
-// address it sees: a server in a country Gemini does not serve gets a 403, a redirect to «not
-// available in your country», or an error naming the location; that server is marked failed.
+// web app and the Android app's API, both at once — and for its ping. Google decides by the address
+// it sees: a server in a country Gemini does not serve gets a 403/451, a redirect to «not available
+// in your country», or an API error naming the location; only such positive evidence marks a
+// server blocked (grey). A server that does not answer in time is «нет ответа» (red), never grey.
 //
 // Two ways through a server:
 // - a real HTTP request (status, redirect, body) through the core's local proxy port. The port goes
 //   through the selector, so it reaches the server in use: while connected that is the active one
-//   only; while disconnected a proxy-only test core is started (as the offline ping does) and each
-//   server is selected in it in turn — the user's connection is never touched;
-// - while connected, the other servers by the core's API (/proxies/{name}/delay): the ping, and
-//   whether Gemini's hosts answer through them at all. The API does not show the answer's status,
-//   so such a server is only «reachable» (its exit country, when the core knows it, can still fail
-//   it); disconnect for the full check of every one.
+//   only; while disconnected a proxy-only test core is started (as the offline ping does): the
+//   core's own URL test runs over every server at once first, then each server is selected in turn
+//   (the ones that answered first, fastest first) — the user's connection is never touched;
+// - while connected, the other servers by the core's API (/proxies/{name}/delay), in parallel: the
+//   ping, and whether Gemini's hosts answer through them at all. The API does not show the answer's
+//   status, so such a server is only «reachable»; disconnect for the full check of every one.
+//
+// Build-106: what made build-105 slow and grey for servers that work —
+// - a 4 s budget for TLS through a proxy plus reading up to 256 KB of the page: a slow but working
+//   server ran out of time, and any exception counted as «blocked»;
+// - the page's body was searched for 'answer/13575153' / 'support.google.com/gemini' and generic
+//   phrases, which the normal Gemini page carries in its footer and embedded strings;
+// - a failed ping to the connection-test URL failed Gemini without asking it;
+// - 3 pings + 2 requests one after another per server (connected: 5 probes in a row).
 
 /// Everything the check asks, in one place.
 abstract final class HappGeminiConfig {
@@ -50,7 +61,8 @@ abstract final class HappGeminiConfig {
   /// Hosts probed through the core's API for servers that can not get the full check.
   static const reachUrls = [pageUrl, 'https://generativelanguage.googleapis.com/'];
 
-  /// Lower-case text in a redirect's target or the page that says Gemini is not served there.
+  /// Lower-case phrases that say Gemini is not served here. Only words: links (Gemini's help
+  /// article, support.google.com/gemini) are on every normal page too.
   static const blockedMarkers = [
     'not supported in your country',
     'not available in your country',
@@ -71,21 +83,37 @@ abstract final class HappGeminiConfig {
     'недоступен в вашей стране',
     'недоступно в вашей стране',
     'не поддерживается в вашей стране',
-    'answer/13575153',
   ];
 
-  /// Redirect targets that mean «not here» even without words: Google's block page and Gemini's
-  /// FAQ, where an unsupported country is sent.
-  static const blockedRedirects = ['/sorry/', 'gemini.google.com/faq', 'support.google.com/gemini'];
+  /// Redirect targets that mean «not here» even without words: Google's block page, Gemini's FAQ
+  /// and the help article an unsupported country is sent to. Only a redirect's target is read for
+  /// them, never the page.
+  static const blockedRedirects = [
+    '/sorry/',
+    'gemini.google.com/faq',
+    'support.google.com/gemini',
+    'answer/13575153',
+    'unsupported',
+  ];
 
-  /// Where Gemini apps are not offered (exit country by the core's IP info).
-  static const unsupportedCountries = {'RU', 'BY', 'CN', 'HK', 'MO', 'IR', 'KP', 'SY', 'CU'};
+  /// A page body is judged by its words only when it is this small and was read whole: the real
+  /// Gemini app is hundreds of KB, an error page a few.
+  static const smallBody = 24 * 1024;
 
-  static const timeout = Duration(seconds: 4);
+  /// One Gemini request (connect, TLS through the server, headers, the start of the body).
+  static const timeout = Duration(seconds: 7);
+
+  /// The quick probe that tells a dead server; a server with nothing at all by then is let go.
+  static const probeTimeout = Duration(milliseconds: 2500);
+
+  /// After a failed probe, how long a Gemini answer is still waited for.
+  static const probeGrace = Duration(milliseconds: 1500);
+
+  /// The core's own URL test over every server before the offline check (at most).
+  static const prefilterBudget = Duration(seconds: 8);
   static const parallel = 6;
-  static const pings = 3;
   static const cacheFor = Duration(minutes: 15);
-  static const bodyLimit = 256 * 1024;
+  static const bodyLimit = 32 * 1024;
 }
 
 enum HappGeminiVerdict {
@@ -96,9 +124,15 @@ enum HappGeminiVerdict {
   /// the server in use).
   reachable,
 
-  /// Not through this server: blocked region, a 403, an error or no answer in time.
-  fail,
+  /// The server (or Gemini through it) did not answer in time: nothing known about the region.
+  noAnswer,
+
+  /// Google said, through this server, that Gemini is not served in its region.
+  blocked,
 }
+
+/// What one answer says.
+enum HappGeminiAnswer { ok, blocked, none }
 
 /// One server's result: [ping] in ms (-1 no answer), when it was measured.
 typedef HappGeminiResult = ({HappGeminiVerdict verdict, int ping, DateTime at});
@@ -111,24 +145,66 @@ bool _hasMarker(String text, List<String> markers) {
   return markers.any(t.contains);
 }
 
-/// Whether one HTTP answer through a server says Gemini works there. [status] 0: no answer
-/// (timeout, refused, TLS error). [location]: a redirect's target; [body]: the start of the page.
-bool happGeminiAnswerOk(HappGeminiTarget target, {required int status, String? location, String body = ''}) {
-  if (status <= 0) return false;
-  if (status == 451) return false;
-  if (_hasMarker(body, HappGeminiConfig.blockedMarkers)) return false;
+bool _isSignIn(String location) {
+  final uri = Uri.tryParse(location);
+  final host = uri?.host.toLowerCase() ?? '';
+  return host == 'accounts.google.com' || host.endsWith('.accounts.google.com');
+}
+
+/// What one HTTP answer through a server says about Gemini there. [status] 0: no answer
+/// (timeout, refused, TLS error). [location]: a redirect's target; [body]: the start of the answer,
+/// [bodyComplete] when it was read to its end (not cut at [HappGeminiConfig.bodyLimit]).
+HappGeminiAnswer happGeminiJudge(
+  HappGeminiTarget target, {
+  required int status,
+  String? location,
+  String body = '',
+  bool bodyComplete = true,
+}) {
+  if (status <= 0) return HappGeminiAnswer.none;
+  if (status == 451) return HappGeminiAnswer.blocked;
   final loc = location ?? '';
-  if (loc.isNotEmpty &&
-      (_hasMarker(loc, HappGeminiConfig.blockedMarkers) || _hasMarker(loc, HappGeminiConfig.blockedRedirects))) {
-    return false;
+  if (loc.isNotEmpty && status >= 300 && status < 400) {
+    // sent on to sign in: Gemini is served here (the continue= link may name anything)
+    if (_isSignIn(loc)) return HappGeminiAnswer.ok;
+    if (_hasMarker(loc, HappGeminiConfig.blockedMarkers) || _hasMarker(loc, HappGeminiConfig.blockedRedirects)) {
+      return HappGeminiAnswer.blocked;
+    }
   }
-  if (status >= 500) return false;
+  // the words of an answer count only when it is a small, whole one: the API's JSON error, an
+  // error page; never the big Gemini page with its footer and embedded strings
+  final judgeBody =
+      target == HappGeminiTarget.api || status >= 400 || (bodyComplete && body.length <= HappGeminiConfig.smallBody);
+  if (judgeBody && _hasMarker(body, HappGeminiConfig.blockedMarkers)) return HappGeminiAnswer.blocked;
+  // overloaded or rate-limited: an answer, but nothing about the region
+  if (status == 429 || status >= 500) return HappGeminiAnswer.none;
   return switch (target) {
     // the API answers a call without a key with 400/401/403 wherever it is served
-    HappGeminiTarget.api => true,
-    // the page: served (200) or sent on to sign in (3xx); a 4xx is Google refusing this address
-    HappGeminiTarget.page => status < 400,
+    HappGeminiTarget.api => HappGeminiAnswer.ok,
+    // the page: served (200) or sent on (3xx); a 403 is Google refusing this address
+    HappGeminiTarget.page => status < 400
+        ? HappGeminiAnswer.ok
+        : (status == 403 ? HappGeminiAnswer.blocked : HappGeminiAnswer.none),
   };
+}
+
+/// Whether one HTTP answer through a server says Gemini works there (see [happGeminiJudge]).
+bool happGeminiAnswerOk(
+  HappGeminiTarget target, {
+  required int status,
+  String? location,
+  String body = '',
+  bool bodyComplete = true,
+}) =>
+    happGeminiJudge(target, status: status, location: location, body: body, bodyComplete: bodyComplete) ==
+    HappGeminiAnswer.ok;
+
+/// The server's verdict from its answers: any positive block wins, then any working answer; with
+/// neither the server is «no answer», never blocked.
+HappGeminiVerdict happGeminiCombine(Iterable<HappGeminiAnswer> answers) {
+  if (answers.contains(HappGeminiAnswer.blocked)) return HappGeminiVerdict.blocked;
+  if (answers.contains(HappGeminiAnswer.ok)) return HappGeminiVerdict.ok;
+  return HappGeminiVerdict.noAnswer;
 }
 
 /// The median of the answered pings; -1 when none answered.
@@ -143,13 +219,55 @@ int happMedianPing(List<int?> pings) {
 }
 
 /// A server checked through the core's API only: [reach] the delays of [HappGeminiConfig.reachUrls]
-/// (null: no answer), [country] its exit country when known.
-HappGeminiVerdict happGeminiFromReach({required List<int?> reach, String? country}) {
-  if (reach.isEmpty || reach.any((d) => d == null || d <= 0)) return HappGeminiVerdict.fail;
-  if (country != null && HappGeminiConfig.unsupportedCountries.contains(country.toUpperCase())) {
-    return HappGeminiVerdict.fail;
+/// (null: no answer). Any of Gemini's hosts answering makes it «reachable»; none, «no answer». The
+/// core's IP info is not used to fail it: it may be the server's entry address, not its exit.
+HappGeminiVerdict happGeminiFromReach({required List<int?> reach}) {
+  if (reach.any((d) => d != null && d > 0)) return HappGeminiVerdict.reachable;
+  return HappGeminiVerdict.noAnswer;
+}
+
+/// Whether a result means Gemini works through the server (for picking one).
+bool happGeminiUsable(HappGeminiVerdict v) => v == HappGeminiVerdict.ok || v == HappGeminiVerdict.reachable;
+
+/// The sort rank of a verdict: works, reachable, (untested = 2), no answer, blocked.
+int happGeminiRank(HappGeminiVerdict v) => switch (v) {
+  HappGeminiVerdict.ok => 0,
+  HappGeminiVerdict.reachable => 1,
+  HappGeminiVerdict.noAnswer => 3,
+  HappGeminiVerdict.blocked => 4,
+};
+
+/// The best server of [cache] for Gemini in [profileId], among [tags]: a fully checked one first,
+/// then a reachable one; the lowest ping within each. Null when none works.
+String? happGeminiBest(
+  Map<String, HappGeminiResult> cache,
+  String profileId,
+  Iterable<String> tags,
+  DateTime now, {
+  Set<String> exclude = const {},
+  bool okOnly = false,
+}) {
+  String? best;
+  HappGeminiResult? bestR;
+  for (final t in tags) {
+    if (exclude.contains(t)) continue;
+    final r = happGeminiOf(cache, profileId, t, now);
+    if (r == null || !happGeminiUsable(r.verdict)) continue;
+    if (okOnly && r.verdict != HappGeminiVerdict.ok) continue;
+    if (bestR == null) {
+      best = t;
+      bestR = r;
+      continue;
+    }
+    final rank = happGeminiRank(r.verdict).compareTo(happGeminiRank(bestR.verdict));
+    final pa = r.ping > 0 ? r.ping : 1 << 30;
+    final pb = bestR.ping > 0 ? bestR.ping : 1 << 30;
+    if (rank < 0 || (rank == 0 && pa < pb)) {
+      best = t;
+      bestR = r;
+    }
   }
-  return HappGeminiVerdict.reachable;
+  return best;
 }
 
 /// The cache key of a server: per subscription, by a hash of its tag.
@@ -168,90 +286,287 @@ final happGeminiCache = StateProvider<Map<String, HappGeminiResult>>((ref) => co
 /// The servers being checked now, per profile id.
 final happGeminiPending = StateProvider<Map<String, Set<String>>>((ref) => const {});
 
+/// How many servers the running check covers, per profile id («Проверено X из N»).
+final happGeminiTotal = StateProvider<Map<String, int>>((ref) => const {});
+
+/// «Gemini: проверено X из N» while a check of [profileId] runs; null otherwise.
+({int done, int total})? happGeminiProgressOf(Map<String, Set<String>> pending, Map<String, int> totals, String id) {
+  final p = pending[id];
+  final total = totals[id];
+  if (p == null || total == null || total <= 1) return null;
+  return (done: (total - p.length).clamp(0, total), total: total);
+}
+
 /// The subscriptions sorted «Лучшие для Gemini» (until their results go stale).
 final happGeminiSorted = StateProvider<Set<String>>((ref) => const {});
 
 void _pending(ProviderContainer ref, String profileId, Set<String>? tags) {
   final all = {...ref.read(happGeminiPending)};
+  final totals = {...ref.read(happGeminiTotal)};
   if (tags == null || tags.isEmpty) {
     all.remove(profileId);
+    totals.remove(profileId);
   } else {
     all[profileId] = tags;
+    totals.putIfAbsent(profileId, () => tags.length);
   }
   ref.read(happGeminiPending.notifier).state = all;
+  ref.read(happGeminiTotal.notifier).state = totals;
 }
 
 void _store(ProviderContainer ref, String profileId, String tag, HappGeminiResult result) {
   ref.read(happGeminiCache.notifier).state = {...ref.read(happGeminiCache), happGeminiKey(profileId, tag): result};
   final p = ref.read(happGeminiPending)[profileId];
-  if (p != null) _pending(ref, profileId, {...p}..remove(tag));
+  // the card stays «checking» until the run ends (and sorts), even with nothing left
+  if (p != null) ref.read(happGeminiPending.notifier).state = {...ref.read(happGeminiPending), profileId: {...p}..remove(tag)};
 }
 
-void _snack(BuildContext context, String ru, String en) {
+/// Keeps [result] for [tag] of [profileId] (the watchdog's checks too).
+void happGeminiStore(ProviderContainer ref, String profileId, String tag, HappGeminiResult result) =>
+    _store(ref, profileId, tag, result);
+
+void _snack(BuildContext context, String ru, String en, {bool legend = false}) {
   if (!context.mounted) return;
   ScaffoldMessenger.maybeOf(context)
     ?..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(duration: const Duration(seconds: 3), content: Text(hr(context, ru, en))));
+    ..showSnackBar(
+      SnackBar(
+        duration: Duration(seconds: legend ? 5 : 3),
+        content: Text(hr(context, ru, en)),
+        action: legend
+            ? SnackBarAction(label: hr(context, 'Цвета', 'Colours'), onPressed: () => happShowGeminiLegend(context))
+            : null,
+      ),
+    );
 }
 
-/// One GET through the local proxy port [port] ([secret]: its password, empty for none). Returns
-/// the status (0 for no answer), the redirect target and the start of the body.
-Future<({int status, String? location, String body, int ms})> happGeminiFetch(
+/// What the colours of the Gemini mark mean.
+void happShowGeminiLegend(BuildContext context) {
+  if (!context.mounted) return;
+  Widget line(Widget mark, String ru, String en) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 6),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(padding: const EdgeInsets.only(top: 2), child: mark),
+        const SizedBox(width: 12),
+        Expanded(child: Text(hr(context, ru, en), style: const TextStyle(fontSize: 14))),
+      ],
+    ),
+  );
+  showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    builder: (context) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              hr(context, 'Значок Gemini у сервера', 'The Gemini mark of a server'),
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            line(
+              const HappGeminiMark(HappGeminiVerdict.ok),
+              'Синий — Gemini открылся через этот сервер',
+              'Blue — Gemini opened through this server',
+            ),
+            line(
+              const HappGeminiMark(HappGeminiVerdict.reachable),
+              'Жёлтый — сервер отвечает, регион не проверен (вы подключены, проверка через API ядра; отключитесь для полной проверки)',
+              'Amber — the server answers, the region was not checked (connected, checked through the core; disconnect for the full check)',
+            ),
+            line(
+              const HappGeminiMark(HappGeminiVerdict.blocked),
+              'Серый — Google ответил, что в регионе сервера Gemini недоступен',
+              'Grey — Google answered that Gemini is not available in the server\'s region',
+            ),
+            line(
+              const HappGeminiMark(HappGeminiVerdict.noAnswer),
+              'Красный контур — сервер не ответил вовремя (о регионе ничего не известно)',
+              'Red outline — the server did not answer in time (nothing known about the region)',
+            ),
+            const SizedBox(height: 4),
+            Text(
+              hr(
+                context,
+                'Результаты хранятся 15 минут. Долгое нажатие на ✦ в заголовке подписки — эта подсказка.',
+                'Results are kept for 15 minutes. Long-press ✦ in the subscription header for this help.',
+              ),
+              style: TextStyle(fontSize: 12, color: Theme.of(context).hintColor),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// The mark itself (the row's badge without its tooltip and tap).
+class HappGeminiMark extends StatelessWidget {
+  const HappGeminiMark(this.verdict, {super.key, this.size = 15});
+  final HappGeminiVerdict verdict;
+  final double size;
+
+  static Color colorOf(HappGeminiVerdict v) => switch (v) {
+    HappGeminiVerdict.ok => const Color(0xFF4F8BF9),
+    HappGeminiVerdict.reachable => const Color(0xFFE3A63A),
+    HappGeminiVerdict.blocked => const Color(0xFF9AA0A6),
+    HappGeminiVerdict.noAnswer => const Color(0xFFE5484D),
+  };
+
+  @override
+  Widget build(BuildContext context) => Icon(
+    switch (verdict) {
+      HappGeminiVerdict.ok || HappGeminiVerdict.reachable || HappGeminiVerdict.blocked => Icons.auto_awesome_rounded,
+      HappGeminiVerdict.noAnswer => Icons.auto_awesome_outlined,
+    },
+    size: size,
+    color: colorOf(verdict),
+  );
+}
+
+/// One GET's answer: the status (0 for no answer), the redirect target, the start of the body and
+/// whether it was read to its end, the time to the answer's headers.
+typedef HappGeminiFetchResult = ({int status, String? location, String body, bool complete, int ms});
+
+const HappGeminiFetchResult _noAnswer = (status: 0, location: null, body: '', complete: false, ms: -1);
+
+/// One GET through the local proxy port [port] ([secret]: its password, empty for none), within
+/// [timeout] in all; [cancel] drops it at once (as no answer).
+Future<HappGeminiFetchResult> happGeminiFetch(
   String url, {
   required int port,
   String secret = '',
   Duration timeout = HappGeminiConfig.timeout,
+  Future<void>? cancel,
 }) async {
   final client = HttpClient()
     ..connectionTimeout = timeout
     ..findProxy = ((_) => secret.isEmpty ? 'PROXY 127.0.0.1:$port' : 'PROXY hiddify:$secret@127.0.0.1:$port')
     ..userAgent =
         'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36';
+  var closed = false;
+  void close() {
+    if (closed) return;
+    closed = true;
+    client.close(force: true);
+  }
+
+  unawaited(cancel?.then((_) => close()));
   final watch = Stopwatch()..start();
+  Duration left() {
+    final l = timeout - watch.elapsed;
+    return l > const Duration(milliseconds: 50) ? l : const Duration(milliseconds: 50);
+  }
+
   try {
-    final request = await client.getUrl(Uri.parse(url)).timeout(timeout);
+    final request = await client.getUrl(Uri.parse(url)).timeout(left());
     request
       ..followRedirects = false
       ..headers.set(HttpHeaders.acceptLanguageHeader, 'en-US,en;q=0.8');
-    final response = await request.close().timeout(timeout);
+    final response = await request.close().timeout(left());
     final ms = watch.elapsedMilliseconds;
-    final bytes = <int>[];
-    await for (final chunk in response.timeout(timeout)) {
-      bytes.addAll(chunk);
-      if (bytes.length >= HappGeminiConfig.bodyLimit) break;
+    final bytes = BytesBuilder(copy: false);
+    var complete = false;
+    try {
+      await () async {
+        await for (final chunk in response) {
+          bytes.add(chunk);
+          if (bytes.length >= HappGeminiConfig.bodyLimit) return;
+        }
+        complete = true;
+      }().timeout(left());
+    } catch (_) {
+      // the headers came: a cut body is still an answer
     }
     return (
       status: response.statusCode,
       location: response.headers.value(HttpHeaders.locationHeader),
-      body: utf8.decode(bytes, allowMalformed: true),
+      body: utf8.decode(
+        bytes.length > HappGeminiConfig.bodyLimit
+            ? bytes.takeBytes().sublist(0, HappGeminiConfig.bodyLimit)
+            : bytes.takeBytes(),
+        allowMalformed: true,
+      ),
+      complete: complete,
       ms: ms,
     );
   } catch (_) {
-    return (status: 0, location: null, body: '', ms: -1);
+    return _noAnswer;
   } finally {
-    client.close(force: true);
+    close();
   }
 }
 
-/// The full check of the server the local port [port] goes through now: the ping (median of 3
-/// requests to [testUrl]) and the Gemini page and API.
-Future<HappGeminiResult> _fullCheck({required int port, required String secret, required String testUrl}) async {
-  final pings = <int?>[];
-  for (var i = 0; i < HappGeminiConfig.pings; i++) {
-    final r = await happGeminiFetch(testUrl, port: port, secret: secret);
-    pings.add(r.status > 0 ? r.ms : null);
-    // a server that does not answer at all is not waited for three times
-    if (i == 0 && r.status <= 0) break;
+/// The full check of the server the local port [port] goes through now: the Gemini page and API at
+/// once (each retried once when it does not answer), and a quick probe of [testUrl] beside them
+/// that lets a dead server go after ~4 s. [knownPing]: a delay the core just measured for this
+/// server, used instead of the probe. The ping is the median of the answered timings.
+Future<HappGeminiResult> happGeminiFullCheck({
+  required int port,
+  required String secret,
+  required String testUrl,
+  int? knownPing,
+  bool Function()? cancelled,
+}) async {
+  final drop = Completer<void>();
+  final answered = Completer<void>();
+  Future<HappGeminiFetchResult> gemini(String url) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (drop.isCompleted || (cancelled?.call() ?? false)) break;
+      final r = await happGeminiFetch(url, port: port, secret: secret, cancel: drop.future);
+      if (r.status > 0) {
+        if (!answered.isCompleted) answered.complete();
+        return r;
+      }
+    }
+    return _noAnswer;
   }
-  final ping = happMedianPing(pings);
-  if (ping < 0) return (verdict: HappGeminiVerdict.fail, ping: -1, at: DateTime.now());
-  final page = await happGeminiFetch(HappGeminiConfig.pageUrl, port: port, secret: secret);
-  var ok = happGeminiAnswerOk(HappGeminiTarget.page, status: page.status, location: page.location, body: page.body);
-  if (ok) {
-    final api = await happGeminiFetch(HappGeminiConfig.apiUrl, port: port, secret: secret);
-    ok = happGeminiAnswerOk(HappGeminiTarget.api, status: api.status, location: api.location, body: api.body);
+
+  final pageF = gemini(HappGeminiConfig.pageUrl);
+  final apiF = gemini(HappGeminiConfig.apiUrl);
+  int? probeMs = knownPing != null && knownPing > 0 ? knownPing : null;
+  if (probeMs == null) {
+    final probe = await happGeminiFetch(
+      testUrl,
+      port: port,
+      secret: secret,
+      timeout: HappGeminiConfig.probeTimeout,
+      cancel: drop.future,
+    );
+    if (probe.status > 0) {
+      probeMs = probe.ms;
+    } else if (!answered.isCompleted) {
+      // the test URL did not answer: Gemini still gets a moment (the URL may be blocked there)
+      final got = await Future.any([
+        answered.future.then((_) => true),
+        Future<bool>.delayed(HappGeminiConfig.probeGrace, () => false),
+      ]);
+      if (!got) {
+        drop.complete();
+        await Future.wait([pageF, apiF]);
+        return (verdict: HappGeminiVerdict.noAnswer, ping: -1, at: DateTime.now());
+      }
+    }
   }
-  return (verdict: ok ? HappGeminiVerdict.ok : HappGeminiVerdict.fail, ping: ping, at: DateTime.now());
+  final page = await pageF;
+  final api = await apiF;
+  final verdict = happGeminiCombine([
+    happGeminiJudge(
+      HappGeminiTarget.page,
+      status: page.status,
+      location: page.location,
+      body: page.body,
+      bodyComplete: page.complete,
+    ),
+    happGeminiJudge(HappGeminiTarget.api, status: api.status, location: api.location, body: api.body),
+  ]);
+  final ping = happMedianPing([probeMs, if (page.status > 0) page.ms, if (api.status > 0) api.ms]);
+  return (verdict: verdict, ping: ping, at: DateTime.now());
 }
 
 String _secretOf(ProviderContainer ref) =>
@@ -259,12 +574,16 @@ String _secretOf(ProviderContainer ref) =>
 
 final _inFlight = <String>{};
 
+/// Whether a check of [profileId] runs now.
+bool happGeminiRunning(String profileId) => _inFlight.any((k) => k.startsWith('$profileId|'));
+
 /// «Лучшие для Gemini» on a subscription card ([only]: one server, from its row's swipe). The rows
-/// are sorted once, at the end, when the whole subscription was checked.
-Future<void> happGeminiTest(BuildContext context, ProfileEntity profile, {String? only}) async {
+/// are sorted once, at the end, when the whole subscription was checked. True when it ran.
+Future<bool> happGeminiTest(BuildContext context, ProfileEntity profile, {String? only, bool quiet = false}) async {
   final ref = ProviderScope.containerOf(context, listen: false);
   final runKey = '${profile.id}|${only ?? '*'}';
-  if (!_inFlight.add(runKey)) return;
+  if (!_inFlight.add(runKey)) return false;
+  var done = false;
   try {
     final status = ref.read(connectionNotifierProvider).valueOrNull;
     final connected = status != null && status is! Disconnected;
@@ -275,75 +594,85 @@ Future<void> happGeminiTest(BuildContext context, ProfileEntity profile, {String
         'Сейчас подключена другая подписка. Отключитесь, чтобы проверить эту',
         'Another subscription is connected. Disconnect to test this one',
       );
-      return;
+      return false;
     }
     // a server pick in flight goes first (≤5 s)
     await HappSwitchActivity.waitIdle();
-    final bool done;
     if (connected) {
-      done = await _connected(context, ref, profile, only);
+      done = context.mounted && await happGeminiConnected(ref, profile.id, only: only, context: context);
     } else {
-      done = await _offline(context, ref, profile, only, active);
+      done = context.mounted && await _offline(context, ref, profile, only, active);
     }
     if (done && only == null) {
       ref.read(happGeminiSorted.notifier).state = {...ref.read(happGeminiSorted), profile.id};
       final now = DateTime.now();
-      final cache = ref.read(happGeminiCache);
-      final good = cache.entries.where(
-        (e) => e.key.startsWith('${profile.id}|') && now.difference(e.value.at) < HappGeminiConfig.cacheFor,
-      );
-      final ok = good.where((e) => e.value.verdict != HappGeminiVerdict.fail).length;
-      if (context.mounted) {
+      final results = [
+        for (final e in ref.read(happGeminiCache).entries)
+          if (e.key.startsWith('${profile.id}|') && now.difference(e.value.at) < HappGeminiConfig.cacheFor) e.value,
+      ];
+      final ok = results.where((r) => happGeminiUsable(r.verdict)).length;
+      final silent = results.where((r) => r.verdict == HappGeminiVerdict.noAnswer).length;
+      final note = silent == 0 ? '' : ', не ответили: $silent';
+      final noteEn = silent == 0 ? '' : ', no answer: $silent';
+      if (context.mounted && !quiet) {
         _snack(
           context,
-          ok == 0 ? 'Gemini не работает ни через один сервер' : 'Gemini работает через серверов: $ok. Лучшие сверху',
-          ok == 0 ? 'Gemini works through no server' : 'Gemini works through $ok servers. Best on top',
+          ok == 0 ? 'Gemini не работает ни через один сервер$note' : 'Gemini работает через серверов: $ok$note. Лучшие сверху',
+          ok == 0 ? 'Gemini works through no server$noteEn' : 'Gemini works through $ok servers$noteEn. Best on top',
+          legend: true,
         );
       }
     }
+    return done;
   } finally {
     _inFlight.remove(runKey);
     _pending(ref, profile.id, null);
   }
 }
 
-/// Connected to [profile]: the server in use gets the full check through the local port; every
-/// other one is probed through the core's API, six at a time.
-Future<bool> _connected(BuildContext context, ProviderContainer ref, ProfileEntity profile, String? only) async {
+/// Connected to [profileId]: the server in use gets the full check through the local port; every
+/// other one is probed through the core's API, six at a time, its probes at once. True when it
+/// ran to its end with the same subscription connected.
+Future<bool> happGeminiConnected(
+  ProviderContainer ref,
+  String profileId, {
+  String? only,
+  BuildContext? context,
+  Set<String> skip = const {},
+}) async {
   final live = ref.read(proxiesOverviewNotifierProvider).valueOrNull;
   if (live == null || live.items.isEmpty) return false;
   final options = ref.read(ConfigOptions.singboxConfigOptions);
   final servers = [
     for (final p in live.items)
-      if (!p.isGroup && p.isVisible && (only == null || p.tag == only)) p,
+      if (!p.isGroup && p.isVisible && (only == null || p.tag == only) && !skip.contains(p.tag)) p,
   ];
   if (servers.isEmpty) return false;
-  _pending(ref, profile.id, {for (final s in servers) s.tag});
+  _pending(ref, profileId, {for (final s in servers) s.tag});
   final selected = live.selected;
-  bool stillHere() => ref.read(serviceRunningProvider) && ref.read(activeProfileProvider).valueOrNull?.id == profile.id;
+  bool stillHere() => ref.read(serviceRunningProvider) && ref.read(activeProfileProvider).valueOrNull?.id == profileId;
 
   final api = options.enableClashApi && options.webSecret.isNotEmpty
       ? HappClashApi(port: options.clashApiPort, secret: options.webSecret)
       : null;
-  if (api == null && servers.any((s) => s.tag != selected)) {
-    if (context.mounted) {
-      _snack(
-        context,
-        'Проверю только текущий сервер. Отключитесь, чтобы проверить все',
-        'Only the current server can be checked now. Disconnect to check every one',
-      );
-    }
+  if (api == null && servers.any((s) => s.tag != selected) && context != null && context.mounted) {
+    _snack(
+      context,
+      'Проверю только текущий сервер. Отключитесь, чтобы проверить все',
+      'Only the current server can be checked now. Disconnect to check every one',
+    );
   }
 
   Future<void> one(OutboundInfo s) async {
     if (!stillHere()) return;
     if (s.tag == selected && options.enableMixedPort) {
-      _store(
-        ref,
-        profile.id,
-        s.tag,
-        await _fullCheck(port: options.mixedPort, secret: _secretOf(ref), testUrl: options.connectionTestUrl),
+      final r = await happGeminiFullCheck(
+        port: options.mixedPort,
+        secret: _secretOf(ref),
+        testUrl: options.connectionTestUrl,
+        cancelled: () => !stillHere(),
       );
+      if (stillHere()) _store(ref, profileId, s.tag, r);
       return;
     }
     if (api == null) return;
@@ -355,22 +684,16 @@ Future<bool> _connected(BuildContext context, ProviderContainer ref, ProfileEnti
       }
     }
 
-    final pings = <int?>[];
-    for (var i = 0; i < HappGeminiConfig.pings; i++) {
-      final d = await probe(options.connectionTestUrl);
-      pings.add(d);
-      if (i == 0 && d == null) break;
+    // the ping and both of Gemini's hosts at once; the hosts once more when neither answered
+    final first = await Future.wait([probe(options.connectionTestUrl), for (final u in HappGeminiConfig.reachUrls) probe(u)]);
+    var reach = first.sublist(1);
+    if (!reach.any((d) => d != null) && first[0] != null && stillHere()) {
+      reach = await Future.wait([for (final u in HappGeminiConfig.reachUrls) probe(u)]);
     }
-    final ping = happMedianPing(pings);
-    if (ping < 0) {
-      _store(ref, profile.id, s.tag, (verdict: HappGeminiVerdict.fail, ping: -1, at: DateTime.now()));
-      return;
-    }
-    final reach = <int?>[for (final url in HappGeminiConfig.reachUrls) await probe(url)];
-    final country = s.ipinfo.countryCode.isEmpty ? null : s.ipinfo.countryCode;
-    _store(ref, profile.id, s.tag, (
-      verdict: happGeminiFromReach(reach: reach, country: country),
-      ping: ping,
+    if (!stillHere()) return;
+    _store(ref, profileId, s.tag, (
+      verdict: happGeminiFromReach(reach: reach),
+      ping: happMedianPing(first[0] != null ? [first[0]] : reach),
       at: DateTime.now(),
     ));
   }
@@ -391,9 +714,24 @@ Future<bool> _connected(BuildContext context, ProviderContainer ref, ProfileEnti
   return stillHere();
 }
 
-/// Nothing connected: a proxy-only test core with [profile]'s servers; each one selected in it in
-/// turn and checked through its local port. The user's own connection does not exist meanwhile,
-/// and connecting calls the test off at once.
+/// The order the offline check takes the servers in: the ones the core's URL test heard from,
+/// fastest first, then the rest as listed (each of those gets the quick probe and is let go soon).
+List<String> happGeminiOfflineOrder(List<String> tags, Map<String, int> prefilter) {
+  final alive = [
+    for (final t in tags)
+      if ((prefilter[t] ?? 0) > 0) t,
+  ]..sort((a, b) => prefilter[a]!.compareTo(prefilter[b]!));
+  return [
+    ...alive,
+    for (final t in tags)
+      if ((prefilter[t] ?? 0) <= 0) t,
+  ];
+}
+
+/// Nothing connected: a proxy-only test core with [profile]'s servers. The core's own URL test
+/// runs over all of them at once first; then each is selected in turn and gets the full check
+/// through the local port, the ones that answered first. The user's own connection does not exist
+/// meanwhile, and connecting calls the test off at once.
 Future<bool> _offline(
   BuildContext context,
   ProviderContainer ref,
@@ -438,21 +776,55 @@ Future<bool> _offline(
     restoreOptions: restore,
     partial: () => true,
     body: (fg) async {
-      for (final tag in tags) {
+      // 1. every server at once by the core's own URL test (a few seconds for all of them)
+      final prefilter = <String, int>{};
+      if (tags.length > 1) {
+        StreamSubscription<OutboundGroupList>? watch;
+        try {
+          watch = fg.outboundsInfo(Empty()).cancelOnUnsubscribe.listen((list) {
+            for (final group in list.items) {
+              for (final item in group.items) {
+                if (item.isGroup || !tags.contains(item.tag)) continue;
+                final d = item.urlTestDelay;
+                if (d > 0 && d < 65000) prefilter[item.tag] = d;
+                if (d >= 65000) prefilter[item.tag] = -1;
+              }
+            }
+          }, onError: (Object _) {});
+          try {
+            await fg.urlTest(UrlTestRequest(tag: happMainSelectorTag));
+          } catch (_) {}
+          final until = DateTime.now().add(HappGeminiConfig.prefilterBudget);
+          while (!core.offlineTest.cancelled && DateTime.now().isBefore(until) && !tags.every(prefilter.containsKey)) {
+            await Future.any([Future<void>.delayed(const Duration(milliseconds: 200)), core.offlineTest.onCancel]);
+          }
+        } finally {
+          await watch?.cancel();
+        }
+      }
+      // 2. the full check, server by server (one selector in the test core)
+      for (final tag in happGeminiOfflineOrder(tags, prefilter)) {
         if (core.offlineTest.cancelled) return true;
         try {
           final picked = await fg.selectOutbound(
             SelectOutboundRequest(groupTag: happMainSelectorTag, outboundTag: tag),
           );
           if (picked.code != ResponseCode.OK) {
-            _store(ref, profile.id, tag, (verdict: HappGeminiVerdict.fail, ping: -1, at: DateTime.now()));
+            _store(ref, profile.id, tag, (verdict: HappGeminiVerdict.noAnswer, ping: -1, at: DateTime.now()));
             continue;
           }
+          final known = prefilter[tag];
           _store(
             ref,
             profile.id,
             tag,
-            await _fullCheck(port: options.mixedPort, secret: secret, testUrl: options.connectionTestUrl),
+            await happGeminiFullCheck(
+              port: options.mixedPort,
+              secret: secret,
+              testUrl: options.connectionTestUrl,
+              knownPing: known != null && known > 0 ? known : null,
+              cancelled: () => core.offlineTest.cancelled,
+            ),
           );
         } catch (_) {
           // the next server

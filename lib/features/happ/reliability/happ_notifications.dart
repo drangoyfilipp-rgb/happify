@@ -170,6 +170,12 @@ class HappNotificationsPage extends ConsumerWidget {
       'Ping and speed results',
       'When a ping or speed test is done',
     ),
+    HappNotifyType.geminiSwitched => (
+      'Gemini: смена сервера',
+      'В режиме «Gemini», когда Gemini заблокирован на сервере и выбран другой',
+      'Gemini: server switched',
+      'In the «Gemini» mode, when Gemini is blocked on the server and another one is picked',
+    ),
   };
 
   @override

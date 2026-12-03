@@ -56,6 +56,10 @@ abstract class HappifyPrefs {
 
   /// «Вид интерфейса»: "bottom" (the bottom menu, as before) or "happ" (no bottom menu; a gear
   /// top left on the home screen opens the settings, as in Happ).
+  /// Режим «Gemini» (the quick settings' «Обычный | Gemini»): only servers Gemini works through are
+  /// picked — by the failover, by the Gemini watchdog, on entering the mode. Off: no Gemini checks.
+  static final geminiMode = PreferencesNotifier.create<bool, bool>("happify_gemini_mode", false);
+
   static final uiLayout = PreferencesNotifier.create<String, String>("happify_ui_layout", "bottom");
 }
 

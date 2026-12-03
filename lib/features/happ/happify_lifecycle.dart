@@ -10,6 +10,7 @@ import 'package:hiddify/features/app_update/notifier/app_update_notifier.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/reliability/happ_bypass.dart';
 import 'package:hiddify/features/happ/reliability/happ_diagnostics.dart';
@@ -81,6 +82,8 @@ class HappifyLifecycle extends HookConsumerWidget {
     });
     // «Автопереключение при сбое» and the liveness indicator, while connected
     ref.listen(happFailoverRuntimeProvider, (_, _) {});
+    // режим «Gemini»: the server in use checked for Gemini while connected (nothing in «Обычный»)
+    ref.listen(happGeminiWatchdogProvider, (_, _) {});
     // «Уведомления» about the subscriptions and the VPN
     ref.listen(happNotificationsWatcherProvider, (_, _) {});
     // «Диагностика» records failures from the start

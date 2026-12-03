@@ -99,11 +99,13 @@ void main() {
       );
     });
 
-    test('403, 451, 5xx, no answer and region pages fail', () {
+    test('403, 451, 5xx, no answer and region pages are not ok (build-106: only some of them blocked)', () {
       expect(happGeminiAnswerOk(HappGeminiTarget.page, status: 403), isFalse);
       expect(happGeminiAnswerOk(HappGeminiTarget.page, status: 451), isFalse);
       expect(happGeminiAnswerOk(HappGeminiTarget.page, status: 503), isFalse);
       expect(happGeminiAnswerOk(HappGeminiTarget.page, status: 0), isFalse, reason: 'timeout');
+      expect(happGeminiJudge(HappGeminiTarget.page, status: 0), HappGeminiAnswer.none, reason: 'a timeout is not a block');
+      expect(happGeminiJudge(HappGeminiTarget.page, status: 503), HappGeminiAnswer.none);
       expect(
         happGeminiAnswerOk(
           HappGeminiTarget.page,
@@ -155,11 +157,10 @@ void main() {
       expect(happMedianPing([-1, 0, 300]), 300);
     });
 
-    test('a server checked through the API only: reachable, failed by an unsupported exit country', () {
+    test('a server checked through the API only: reachable when a Gemini host answers, else no answer', () {
       expect(happGeminiFromReach(reach: [120, 200]), HappGeminiVerdict.reachable);
-      expect(happGeminiFromReach(reach: [120, null]), HappGeminiVerdict.fail);
-      expect(happGeminiFromReach(reach: [120, 200], country: 'ru'), HappGeminiVerdict.fail);
-      expect(happGeminiFromReach(reach: [120, 200], country: 'NL'), HappGeminiVerdict.reachable);
+      expect(happGeminiFromReach(reach: [120, null]), HappGeminiVerdict.reachable);
+      expect(happGeminiFromReach(reach: [null, null]), HappGeminiVerdict.noAnswer);
     });
 
     test('results last 15 minutes, per subscription', () {
@@ -210,6 +211,10 @@ void main() {
           isFalse,
         );
         expect(r.ms, greaterThanOrEqualTo(0));
+        expect(
+          happGeminiJudge(HappGeminiTarget.page, status: r.status, location: r.location, body: r.body),
+          HappGeminiAnswer.blocked,
+        );
       } finally {
         await proxy.close(force: true);
       }

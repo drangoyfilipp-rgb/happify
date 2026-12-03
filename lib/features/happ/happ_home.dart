@@ -21,6 +21,7 @@ import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_profile_editor.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
+import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
 import 'package:hiddify/features/happ/happify_swipe_row.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
@@ -725,6 +726,8 @@ class HappHomeContent extends HookConsumerWidget {
       children: [
         const HappConnectedSinceKeeper(),
         const Center(child: HappPowerButton()),
+        // «Режим: Gemini» while the quick settings' mode is on
+        const HappGeminiModeChip(),
         SizedBox(
           height: 34,
           child: Padding(
@@ -919,6 +922,7 @@ class HappProfileCard extends HookConsumerWidget {
     });
     final pinging = ref.watch(happPingPending.select((p) => p.containsKey(profile.id)));
     final geminiTesting = ref.watch(happGeminiPending.select((p) => p.containsKey(profile.id)));
+    final geminiProgress = happGeminiProgressOf(ref.watch(happGeminiPending), ref.watch(happGeminiTotal), profile.id);
     // «Найти самый быстрый» running on this subscription: «2/5» in the card's subtitle
     final speedProgress = ref.watch(happSpeedProgress.select((p) => p[profile.id]));
     final subInfo = remote?.subInfo;
@@ -950,6 +954,11 @@ class HappProfileCard extends HookConsumerWidget {
         context,
         'Ищу самый быстрый: ${happSpeedProgressLabel(speedProgress.at, speedProgress.total)}',
         'Finding the fastest: ${happSpeedProgressLabel(speedProgress.at, speedProgress.total)}',
+      ),
+      _ when geminiProgress != null => hr(
+        context,
+        'Gemini: проверено ${geminiProgress.done} из ${geminiProgress.total}',
+        'Gemini: checked ${geminiProgress.done} of ${geminiProgress.total}',
       ),
       null => updated,
       0 => '$updated | ${hr(context, 'Автообновление - выкл.', 'Auto update - off')}',
@@ -1026,6 +1035,7 @@ class HappProfileCard extends HookConsumerWidget {
                       _HeaderIcon(
                         tooltip: hr(context, 'Лучшие для Gemini', 'Best for Gemini'),
                         onTap: geminiTesting ? null : () => _geminiAll(context),
+                        onLongPress: () => happShowGeminiActions(context, profile),
                         child: HappGeminiIcon(active: geminiTesting, color: c.icon),
                       ),
                       ProfileActionsMenu(
@@ -1244,9 +1254,10 @@ class HappProfileCard extends HookConsumerWidget {
 }
 
 class _HeaderIcon extends StatelessWidget {
-  const _HeaderIcon({required this.child, required this.onTap, required this.tooltip});
+  const _HeaderIcon({required this.child, required this.onTap, required this.tooltip, this.onLongPress});
   final Widget child;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
   final String tooltip;
 
   @override
@@ -1254,6 +1265,7 @@ class _HeaderIcon extends StatelessWidget {
     message: tooltip,
     child: InkResponse(
       onTap: onTap,
+      onLongPress: onLongPress,
       radius: 20,
       child: SizedBox(width: 38, height: 38, child: Center(child: child)),
     ),
@@ -1550,11 +1562,7 @@ class HappServerList extends HookConsumerWidget {
       final byGemini = {
         for (final i in items)
           if (gem(i.tag) case final r?)
-            i.tag: switch (r.verdict) {
-              HappGeminiVerdict.ok => 0,
-              HappGeminiVerdict.reachable => 1,
-              HappGeminiVerdict.fail => 3,
-            },
+            i.tag: happGeminiRank(r.verdict),
       };
       // «Лучшие для Gemini» sorted this card, while its results are fresh
       final useGemini = geminiSorted && byGemini.isNotEmpty;
@@ -2050,29 +2058,30 @@ class HappGeminiIcon extends HookWidget {
   }
 }
 
-/// A row's small Gemini mark: coloured when Gemini works through the server, amber when its hosts
-/// answer but the region was not checked, grey when it does not work.
+/// A row's small Gemini mark: blue when Gemini works through the server, amber when its hosts
+/// answer but the region was not checked, grey when Google said the region is not served, a red
+/// outline when the server did not answer in time. A tap explains the colours.
 class HappGeminiBadge extends StatelessWidget {
   const HappGeminiBadge(this.verdict, {super.key});
   final HappGeminiVerdict verdict;
 
   @override
   Widget build(BuildContext context) {
-    final (color, ru, en) = switch (verdict) {
-      HappGeminiVerdict.ok => (const Color(0xFF4F8BF9), 'Gemini работает', 'Gemini works'),
+    final (ru, en) = switch (verdict) {
+      HappGeminiVerdict.ok => ('Gemini работает', 'Gemini works'),
       HappGeminiVerdict.reachable => (
-        const Color(0xFFE3A63A),
         'Gemini отвечает, регион не проверен (отключитесь для полной проверки)',
         'Gemini answers, region not checked (disconnect for the full check)',
       ),
-      HappGeminiVerdict.fail => (const Color(0xFF9AA0A6), 'Gemini не работает', 'Gemini does not work'),
+      HappGeminiVerdict.blocked => ('Gemini недоступен в регионе сервера', 'Gemini is not served in this region'),
+      HappGeminiVerdict.noAnswer => ('Сервер не ответил вовремя', 'The server did not answer in time'),
     };
     return Tooltip(
       message: hr(context, ru, en),
-      child: Icon(
-        verdict == HappGeminiVerdict.fail ? Icons.auto_awesome_outlined : Icons.auto_awesome_rounded,
-        size: 15,
-        color: color,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => happShowGeminiLegend(context),
+        child: Padding(padding: const EdgeInsets.all(2), child: HappGeminiMark(verdict)),
       ),
     );
   }

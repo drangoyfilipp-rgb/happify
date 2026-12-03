@@ -83,6 +83,7 @@ void main() {
         HappNotifyType.throttled: false,
         HappNotifyType.subUpdated: false,
         HappNotifyType.testResults: false,
+        HappNotifyType.geminiSwitched: true,
       });
       expect(happNotifyOn(HappNotifyType.serverSwitched, true), isTrue);
       expect(happNotifyOn(HappNotifyType.vpnProblem, false), isFalse);

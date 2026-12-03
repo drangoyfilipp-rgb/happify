@@ -21,7 +21,11 @@ enum HappNotifyType {
   subUpdated(false),
 
   /// A ping or speed test finished.
-  testResults(false);
+  testResults(false),
+
+  /// Режим «Gemini»: Gemini was blocked on the server in use and the app moved to another one (or
+  /// found none). Last in the list: each kind's notification id comes from its place.
+  geminiSwitched(true);
 
   const HappNotifyType(this.defaultOn);
 

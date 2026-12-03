@@ -7,7 +7,10 @@ import 'package:hiddify/core/utils/preferences_utils.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_home.dart';
+import 'package:hiddify/features/happ/happify_gemini.dart';
+import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
 import 'package:hiddify/features/happ/reliability/happ_core_log_tap.dart';
@@ -340,7 +343,15 @@ class HappFailoverRuntime with InfraLogger {
         final probed = machine.onProbe(ok: delay != null, now: DateTime.now());
         step = probed;
         final pref = machine.preferred;
-        if (probed.probePreferred && pref != null) {
+        // режим «Gemini»: never back to a server where Gemini is blocked
+        final mayReturn =
+            pref != null &&
+            happGeminiMayReturn(
+              geminiMode: ref.read(HappifyPrefs.geminiMode),
+              preferred: pref,
+              pools: happGeminiPools(ref.read(happGeminiCache), profileId, [pref], DateTime.now()),
+            );
+        if (probed.probePreferred && pref != null && mayReturn) {
           int? prefDelay;
           try {
             prefDelay = await api.delay(pref, url: testUrl);
@@ -419,6 +430,7 @@ class HappFailoverRuntime with InfraLogger {
     _busy = true;
     final epoch = _epoch;
     ({String tag, bool protocolFallback})? choice;
+    var geminiFallback = false;
     var done = false;
     try {
       // the protocol of each server, from the saved config; kept alive while it is read
@@ -447,9 +459,12 @@ class HappFailoverRuntime with InfraLogger {
                   (p.ipinfo.countryCode.isEmpty ? null : p.ipinfo.countryCode.toUpperCase()),
             ),
       ];
+      // режим «Gemini»: a server Google said no to is never a candidate; the Gemini ones go first
+      final geminiMode = ref.read(HappifyPrefs.geminiMode);
+      final pools = happGeminiPools(ref.read(happGeminiCache), profileId, [for (final s in servers) s.tag], now);
       final toTest = [
         for (final s in servers)
-          if (s.tag != current && !machine.isBad(s.tag, now)) s.tag,
+          if (s.tag != current && !machine.isBad(s.tag, now) && !(geminiMode && pools.blocked.contains(s.tag))) s.tag,
       ];
       final delays = await _probeMany(toTest);
       // a candidate that did not answer waits a few minutes before it is tried again
@@ -459,7 +474,15 @@ class HappFailoverRuntime with InfraLogger {
       ], DateTime.now());
       // the best ones, each re-tested twice right before the switch: one answer a few seconds ago
       // is not enough (that is how the failover used to land on a dead server)
-      for (final candidate in happRankReplacements(current: current, servers: servers, delays: delays, limit: 4)) {
+      final order = happGeminiFailoverOrder(
+        geminiMode: geminiMode,
+        current: current,
+        servers: servers,
+        delays: delays,
+        pools: pools,
+      );
+      final primaryTags = {for (final c in order.primary) c.tag};
+      for (final candidate in [...order.primary, ...order.fallback]) {
         if (_disposed || epoch != _epoch) break;
         final retests = <int?>[];
         for (var i = 0; i < 2; i++) {
@@ -474,6 +497,8 @@ class HappFailoverRuntime with InfraLogger {
         }
         if (happCandidateConfirmed(retests)) {
           choice = candidate;
+          // a notice only when Gemini servers were known and none of them is alive
+          geminiFallback = happGeminiFellBack(geminiMode: geminiMode, pools: pools, chosen: candidate.tag, primary: primaryTags);
           break;
         }
         loggy.debug('failover: candidate [${candidate.tag}] failed its re-test');
@@ -492,6 +517,19 @@ class HappFailoverRuntime with InfraLogger {
     final isRu = happIsRu(ref);
     final name = happCleanName(choice.tag);
     final was = happCleanName(current);
+    if (geminiFallback) {
+      // no server Gemini works through is alive: a working connection first
+      unawaited(
+        happNotify(
+          ref.read(sharedPreferencesProvider).valueOrNull,
+          HappNotifyType.geminiSwitched,
+          isRu: isRu,
+          ru: ('Нет живых серверов с Gemini', '$was не отвечал, серверы с Gemini тоже. Сейчас: $name (Gemini может не работать)'),
+          en: ('No live server with Gemini', '$was stopped answering, so did the Gemini ones. Now: $name (Gemini may not work)'),
+        ),
+      );
+      return;
+    }
     unawaited(
       happNotify(
         ref.read(sharedPreferencesProvider).valueOrNull,
