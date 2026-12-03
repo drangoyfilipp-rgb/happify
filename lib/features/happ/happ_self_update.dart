@@ -1,10 +1,11 @@
 import 'package:hiddify/core/model/environment.dart';
 import 'package:hiddify/features/app_update/model/remote_version_entity.dart';
 
-/// Happify updates itself from its own releases: CI tags each one build-N and builds the APK
-/// with --build-number N, so the running app's build number (versionCode) is that N.
-const happReleasesLatestApiUrl = 'https://api.github.com/repos/drangoyfilipp-rgb/Happ/releases/latest';
-const happReleasesPageUrl = 'https://github.com/drangoyfilipp-rgb/Happ/releases/latest';
+/// Happify updates itself from its own releases (this repo, happify; the old Happ repo stopped at
+/// build-43): CI tags each one build-N and builds the APK with --build-number N, the same N, so the
+/// running app's build number (versionCode) is that N.
+const happReleasesLatestApiUrl = 'https://api.github.com/repos/drangoyfilipp-rgb/happify/releases/latest';
+const happReleasesPageUrl = 'https://github.com/drangoyfilipp-rgb/happify/releases/latest';
 
 /// The automatic check runs at most this often.
 const happUpdateCheckEvery = Duration(hours: 6);

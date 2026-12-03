@@ -4,9 +4,14 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
+import 'package:hiddify/core/app_info/app_info_provider.dart';
+import 'package:hiddify/core/localization/translations.dart';
+import 'package:hiddify/core/model/failures.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
+import 'package:hiddify/features/app_update/notifier/app_update_notifier.dart';
+import 'package:hiddify/features/app_update/notifier/app_update_state.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_device.dart';
@@ -21,6 +26,59 @@ import 'package:hiddify/utils/utils.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 const _platform = MethodChannel('com.hiddify.app/platform');
+
+/// «Проверить сейчас»: the latest Happify release checked at once, whatever the 6-hour throttle
+/// says. Always answers: «Установлена последняя сборка», the new build with its «Скачать», or why
+/// the check failed. A build the user put off («Позже») is offered again here.
+class HappifyCheckUpdateNowTile extends HookConsumerWidget {
+  const HappifyCheckUpdateNowTile({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final appInfo = ref.watch(appInfoProvider).valueOrNull;
+    if (appInfo == null || !appInfo.release.allowCustomUpdateChecker) return const SizedBox.shrink();
+    final checking = ref.watch(appUpdateNotifierProvider) is AppUpdateStateChecking;
+    final t = ref.watch(translationsProvider).valueOrNull;
+
+    Future<void> check() async {
+      final result = await ref.read(appUpdateNotifierProvider.notifier).check();
+      if (!context.mounted) return;
+      switch (result) {
+        case AppUpdateStateAvailable(:final versionInfo) || AppUpdateStateIgnored(:final versionInfo):
+          await ref
+              .read(dialogNotifierProvider.notifier)
+              .showNewVersion(currentVersion: appInfo.buildNumber, newVersion: versionInfo, canIgnore: false);
+        case AppUpdateStateNotAvailable():
+          ref
+              .read(inAppNotificationControllerProvider)
+              .showSuccessToast(
+                hr(
+                  context,
+                  'Установлена последняя сборка (${appInfo.buildNumber})',
+                  'You have the latest build (${appInfo.buildNumber})',
+                ),
+              );
+        case AppUpdateStateError(:final error):
+          ref
+              .read(inAppNotificationControllerProvider)
+              .showErrorToast(
+                '${hr(context, 'Не удалось проверить обновления', 'Could not check for updates')}'
+                '${t == null ? '' : ': ${t.presentShortError(error)}'}',
+              );
+        default:
+          break;
+      }
+    }
+
+    return ListTile(
+      leading: const Icon(Icons.update_rounded),
+      title: Text(hr(context, 'Проверить обновления сейчас', 'Check for updates now')),
+      subtitle: Text(hr(context, 'Сейчас: сборка ${appInfo.buildNumber}', 'Installed: build ${appInfo.buildNumber}')),
+      trailing: checking ? const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2)) : null,
+      onTap: checking ? null : check,
+    );
+  }
+}
 
 /// "Expert mode": brings back every Hiddify setting hidden in the simple mode.
 class ExpertModeTile extends ConsumerWidget {
@@ -116,6 +174,7 @@ class HappifyGeneralTiles extends ConsumerWidget {
           value: ref.watch(HappifyPrefs.checkUpdates),
           onChanged: ref.read(HappifyPrefs.checkUpdates.notifier).update,
         ),
+        const HappifyCheckUpdateNowTile(),
         // the rest works well as it is; it is there for whoever wants to change it
         if (ref.watch(HappifyPrefs.expertMode)) ...[
         SwitchListTile.adaptive(

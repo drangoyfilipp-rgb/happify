@@ -6,7 +6,7 @@ Map<String, dynamic> _release(String tag, {List<String> assets = const [], bool 
   'tag_name': tag,
   'draft': draft,
   'prerelease': pre,
-  'html_url': 'https://github.com/drangoyfilipp-rgb/Happ/releases/tag/$tag',
+  'html_url': 'https://github.com/drangoyfilipp-rgb/happify/releases/tag/$tag',
   'published_at': '2026-11-17T08:00:00Z',
   'assets': [
     for (final a in assets) {'name': a, 'browser_download_url': 'https://x/$tag/$a', 'size': 10},
