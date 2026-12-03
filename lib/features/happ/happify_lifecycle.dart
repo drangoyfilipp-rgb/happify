@@ -23,10 +23,21 @@ import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/profile/notifier/profile_notifier.dart';
+import 'package:hiddify/features/profile/notifier/profiles_update_notifier.dart';
 import 'package:hiddify/features/proxy/data/proxy_data_providers.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 const _platform = MethodChannel('com.hiddify.app/platform');
+
+/// Updates every subscription that is due, in the background; never throws, never blocks the UI.
+Future<void> happCatchUpSubscriptions(WidgetRef ref) async {
+  try {
+    if (!ref.read(Preferences.introCompleted)) return;
+    await ref.read(foregroundProfilesUpdateNotifierProvider.notifier).catchUp();
+  } catch (_) {
+    // the next open or the 15-min tick tries again
+  }
+}
 
 /// The kill switch as Android sees it: whether the system keeps Happify always on and blocks
 /// traffic without it. Unknown while the VPN is off or before Android 10.
@@ -58,6 +69,9 @@ class HappifyLifecycle extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // counts the connections this app starts from the very beginning: a tunnel that was already
+    // up when the app opened keeps the server the core has
+    ref.listen(happConnectStartsProvider, (_, _) {});
     ref.listen(happifyLastServerProvider, (_, _) {});
     // the user picked a server: the one «Последний сервер» brings back in this profile (the
     // failover's own switches never emit this)
@@ -132,6 +146,9 @@ class HappifyLifecycle extends HookConsumerWidget {
       } finally {
         busy.value = false;
       }
+      // every other subscription whose interval passed while the app slept, in the background
+      // (after the active one: the core is not asked to validate two configs at once)
+      unawaited(happCatchUpSubscriptions(ref));
     }
 
     // «Проверять обновления»: a newer Happify build, at most every 6 hours (checkOnStart throttles)
@@ -161,6 +178,9 @@ class HappifyLifecycle extends HookConsumerWidget {
       final now = next.valueOrNull;
       if (now is Connected) {
         retries.value = 0;
+        // the VPN came up (maybe started by the system while the app slept): stale subscriptions
+        // are updated now, through the working tunnel
+        if (was is! Connected && !busy.value) unawaited(happCatchUpSubscriptions(ref));
         if (pingPending.value && !busy.value) {
           unawaited(Future<void>.delayed(const Duration(seconds: 1), ping));
         }

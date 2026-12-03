@@ -190,6 +190,13 @@ class UpdateProfileNotifier extends _$UpdateProfileNotifier with AppLogger {
     state = const AsyncLoading();
     if (!isBulk) unawaited(ref.read(hapticServiceProvider.notifier).lightImpact());
     final cancelToken = _cancelToken = CancelToken();
+    // Happify: a download that hangs (the tunnel's server died, the panel never answers) is called
+    // off: the old config stays and the card's spinner never spins forever
+    var timedOut = false;
+    final watchdog = Timer(happSubUpdateTimeout, () {
+      timedOut = true;
+      cancelToken.cancel('timeout');
+    });
     // Build-42: the config as it was, to tell whether the update changed it (no reload if not)
     final configBefore = await _readConfig(profile.id);
     AsyncValue<Unit?> result;
@@ -239,12 +246,16 @@ class UpdateProfileNotifier extends _$UpdateProfileNotifier with AppLogger {
       result = AsyncError(e, st);
     }
 
+    watchdog.cancel();
+    if (timedOut && result is! AsyncError) {
+      result = AsyncError(TimeoutException('subscription update', happSubUpdateTimeout), StackTrace.current);
+    }
     // a newer update owns the state now
     if (run != _run) return;
     _cancelToken = null;
     _startedAt = null;
     // stopped (the provider went away): back to idle, without an error
-    if (cancelToken.isCancelled) {
+    if (cancelToken.isCancelled && !timedOut) {
       _resetTimer?.cancel();
       state = const AsyncData(null);
       return;

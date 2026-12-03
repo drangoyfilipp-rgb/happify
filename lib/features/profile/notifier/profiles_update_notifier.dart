@@ -60,6 +60,22 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
 
   NeatPeriodicTaskScheduler? _scheduler;
   bool _forceNextRun = false;
+  bool _catchUpNextRun = false;
+  DateTime? _lastCatchUp;
+
+  /// Happify: the app came back (or the VPN started) after a while: every subscription whose own
+  /// interval has passed is updated now, in the background, instead of waiting for the next 15-min
+  /// tick, which never came while Android kept the app asleep. Not forced: a subscription that is
+  /// not due is left alone, and nothing is reported. At most once a minute.
+  Future<void> catchUp() async {
+    final now = DateTime.now();
+    final last = _lastCatchUp;
+    if (last != null && now.difference(last) < const Duration(minutes: 1)) return;
+    _lastCatchUp = now;
+    loggy.debug("catching up on due updates");
+    _catchUpNextRun = true;
+    await _scheduler?.trigger();
+  }
 
   Future<void> trigger() async {
     loggy.debug("triggering update");
@@ -96,12 +112,14 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
       force = true;
       _forceNextRun = false;
     }
+    final catchUp = _catchUpNextRun;
+    _catchUpNextRun = false;
 
     final previousRun = DateTime.tryParse(ref.read(sharedPreferencesProvider).requireValue.getString(prefKey) ?? "");
     // Build-42: a skipped check no longer counts as a run, and a run is stamped with its start: before,
     // the end of a run that updated something made the next check (15 min after its start) "too soon",
     // and every skip stamped itself again, so an hourly subscription waited up to 1.5 h
-    if (!force && !happUpdateCheckDue(previousRun, DateTime.now(), interval)) {
+    if (!force && !catchUp && !happUpdateCheckDue(previousRun, DateTime.now(), interval)) {
       loggy.debug("too soon! previous run: [$previousRun]");
       return;
     }
@@ -131,7 +149,8 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
             remoteProfiles.any((p) => p.id == id && p.lastUpdate.isAfter(since)),
       );
       final toUpdate = remoteProfiles.where((profile) {
-        if (!force && gaveUp(failing[profile.id], now)) {
+        // the user is here (a catch-up on open): a subscription that kept failing is tried again
+        if (!force && !catchUp && gaveUp(failing[profile.id], now)) {
           loggy.debug("skipping profile [${profile.id}] update: failing since [${failing[profile.id]}]");
           return false;
         }

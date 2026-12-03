@@ -1,5 +1,8 @@
 // Build-42: the subscription auto-update, the rules without I/O (test/features/happ/happify_build42_test.dart).
 
+/// The longest a subscription download may take before it is called off (the old config stays).
+const happSubUpdateTimeout = Duration(seconds: 45);
+
 /// How early a check may come and still count: the periodic check and the update itself take a few
 /// seconds, so an "hourly" update checked every 15 minutes must not miss its slot by those seconds
 /// and wait a whole extra round.

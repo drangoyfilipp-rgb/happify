@@ -452,7 +452,33 @@ class HappFailoverRuntime with InfraLogger {
           if (s.tag != current && !machine.isBad(s.tag, now)) s.tag,
       ];
       final delays = await _probeMany(toTest);
-      choice = happChooseReplacement(current: current, servers: servers, delays: delays);
+      // a candidate that did not answer waits a few minutes before it is tried again
+      machine.markBad([
+        for (final t in toTest)
+          if ((delays[t] ?? 0) <= 0) t,
+      ], DateTime.now());
+      // the best ones, each re-tested twice right before the switch: one answer a few seconds ago
+      // is not enough (that is how the failover used to land on a dead server)
+      for (final candidate in happRankReplacements(current: current, servers: servers, delays: delays, limit: 4)) {
+        if (_disposed || epoch != _epoch) break;
+        final retests = <int?>[];
+        for (var i = 0; i < 2; i++) {
+          int? d;
+          try {
+            d = await api.delay(candidate.tag, url: testUrl, timeout: const Duration(seconds: 4));
+          } on HappClashUnavailable {
+            d = null;
+          }
+          retests.add(d);
+          if (d == null) break;
+        }
+        if (happCandidateConfirmed(retests)) {
+          choice = candidate;
+          break;
+        }
+        loggy.debug('failover: candidate [${candidate.tag}] failed its re-test');
+        machine.markBad([candidate.tag], DateTime.now());
+      }
       done = true;
     } catch (e, st) {
       loggy.warning('failover: looking for a replacement failed', e, st);

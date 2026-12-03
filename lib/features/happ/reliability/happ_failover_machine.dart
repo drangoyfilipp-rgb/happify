@@ -14,6 +14,10 @@
 // - the server the user picked is remembered; once it answers two probes in a row (and enough time
 //   has passed since it failed) it is picked again; a server that fails again soon after such a
 //   return waits twice as long before the next one (no flapping);
+// - a replacement is only a server that answered just now: every candidate is probed, the best
+//   ones re-tested twice right before the switch, a server that failed in the last few minutes is
+//   skipped; after the switch it is verified, and if it fails twice it is marked bad and the next
+//   one is tried (at most [HappFailoverTiming.maxHops] in a row), never back and forth forever;
 // - lowest and balance are never switched away from: the core picks inside them; it is only asked
 //   to test again.
 
@@ -64,6 +68,9 @@ class HappFailoverTiming {
     this.passiveMinGap = const Duration(seconds: 15),
     this.groupRefreshGap = const Duration(seconds: 60),
     this.screenOnStale = const Duration(seconds: 30),
+    this.verifyRecheck = const Duration(seconds: 3),
+    this.verifyFailures = 2,
+    this.maxHops = 3,
   });
 
   final Duration periodic;
@@ -82,6 +89,14 @@ class HappFailoverTiming {
   final Duration passiveMinGap;
   final Duration groupRefreshGap;
   final Duration screenOnStale;
+
+  /// After a switch made by the failover: how soon a failed verification is repeated, and how many
+  /// failures in a row make the new server count as dead (then the next one is tried).
+  final Duration verifyRecheck;
+  final int verifyFailures;
+
+  /// Replacements tried one after another for one outage before giving up for a while.
+  final int maxHops;
 }
 
 /// What the runtime does after an event. [probeIn] replaces whatever probe was scheduled: null
@@ -162,6 +177,12 @@ class HappFailoverMachine {
 
   HappLiveness level = HappLiveness.idle;
 
+  /// The server in use is a replacement this machine just switched to, not answered a probe yet.
+  bool verifying = false;
+
+  /// Replacements tried in a row for the current outage.
+  int hops = 0;
+
   bool get onPreferred => current != null && current == preferred;
 
   /// Connected: [current] is what the core has selected, [preferred] what the user picked last.
@@ -175,6 +196,8 @@ class HappFailoverMachine {
     autoSince = this.preferred == current ? null : DateTime.fromMillisecondsSinceEpoch(0);
     returnHold = timing.returnHoldBase;
     returnedAt = null;
+    verifying = false;
+    hops = 0;
     level = HappLiveness.idle;
     return HappFailoverStep(level: level, probeIn: timing.afterConnect);
   }
@@ -191,6 +214,8 @@ class HappFailoverMachine {
     returnHold = timing.returnHoldBase;
     returnedAt = null;
     badUntil.remove(tag);
+    verifying = false;
+    hops = 0;
     if (level != HappLiveness.noInternet) level = HappLiveness.idle;
     return HappFailoverStep(level: level, probeIn: timing.verifySwitch);
   }
@@ -219,6 +244,7 @@ class HappFailoverMachine {
     currentIsGroup = previousIsGroup;
     preferredOk = 0;
     fails = 0;
+    verifying = false;
     if (onPreferred) {
       autoSince = null;
     } else {
@@ -236,6 +262,8 @@ class HappFailoverMachine {
     _forgetExpired(now);
     if (ok) {
       fails = 0;
+      verifying = false;
+      hops = 0;
       level = HappLiveness.ok;
       if (onPreferred && returnedAt != null && now.difference(returnedAt!) >= timing.stableAfterReturn) {
         // back on it and it held: the next return needs only the usual wait
@@ -250,6 +278,14 @@ class HappFailoverMachine {
     }
     fails++;
     preferredOk = 0;
+    if (verifying) {
+      // the server just switched to: rechecked quickly; dead after [verifyFailures] misses
+      if (fails < timing.verifyFailures) {
+        level = HappLiveness.switching;
+        return HappFailoverStep(level: level, probeIn: timing.verifyRecheck);
+      }
+      return _replacementDead(now);
+    }
     if (fails < timing.failuresToAct) {
       level = HappLiveness.warn;
       return HappFailoverStep(level: level, probeIn: timing.recheck);
@@ -292,6 +328,8 @@ class HappFailoverMachine {
     preferredOk = 0;
     if (chosen == null || chosen == current) {
       level = HappLiveness.bad;
+      verifying = false;
+      hops = 0;
       return HappFailoverStep(level: level, probeIn: screenOn ? timing.allDeadRecheck : null);
     }
     if (onPreferred) {
@@ -308,8 +346,33 @@ class HappFailoverMachine {
     currentIsGroup = false;
     // the user's own server came up as the best one: back on it
     if (onPreferred) autoSince = null;
+    verifying = true;
+    hops++;
     level = HappLiveness.switching;
     return HappFailoverStep(level: level, switchTo: chosen, probeIn: timing.verifySwitch);
+  }
+
+  /// The server switched to does not work either: it waits as a bad one, and the next is tried
+  /// (the internet was checked moments ago), unless [HappFailoverTiming.maxHops] were tried already.
+  HappFailoverStep _replacementDead(DateTime now) {
+    final dead = current;
+    if (dead != null) badUntil[dead] = now.add(timing.badServerFor);
+    fails = 0;
+    verifying = false;
+    if (hops >= timing.maxHops || !autoSwitch) {
+      hops = 0;
+      level = HappLiveness.bad;
+      return HappFailoverStep(level: level, probeIn: screenOn ? timing.allDeadRecheck : null);
+    }
+    level = HappLiveness.switching;
+    return HappFailoverStep(level: level, pickReplacement: true);
+  }
+
+  /// Marks [tags] as failed just now (a candidate that did not answer): skipped for a while.
+  void markBad(Iterable<String> tags, DateTime now) {
+    for (final t in tags) {
+      badUntil[t] = now.add(timing.badServerFor);
+    }
   }
 
   /// Whether the user's server may be tried again now.
@@ -337,6 +400,9 @@ class HappFailoverMachine {
     autoSince = null;
     returnedAt = now;
     badUntil.remove(back);
+    // the user's own server back: checked as usual (three misses), not as a fresh replacement
+    verifying = false;
+    hops = 0;
     level = HappLiveness.switching;
     return HappFailoverStep(level: level, switchTo: back, returning: true, probeIn: timing.verifySwitch);
   }
@@ -424,6 +490,29 @@ typedef HappFailoverServer = ({String tag, String family, String? country});
   }
   return (tag: best.tag, protocolFallback: fallback);
 }
+
+/// Every server [happChooseReplacement] would take, best first: the first is its choice, the next
+/// the one it would take without it, and so on. Only servers that answered in [delays].
+List<({String tag, bool protocolFallback})> happRankReplacements({
+  required String current,
+  required List<HappFailoverServer> servers,
+  required Map<String, int?> delays,
+  Set<String> exclude = const {},
+  int limit = 6,
+}) {
+  final out = <({String tag, bool protocolFallback})>[];
+  final skip = {...exclude};
+  while (out.length < limit) {
+    final next = happChooseReplacement(current: current, servers: servers, delays: delays, exclude: skip);
+    if (next == null) break;
+    out.add(next);
+    skip.add(next.tag);
+  }
+  return out;
+}
+
+/// Whether a candidate is alive right before the switch: every one of its re-tests answered.
+bool happCandidateConfirmed(List<int?> retests) => retests.isNotEmpty && retests.every((d) => d != null && d > 0);
 
 /// The protocol family of a server, for the fallback: what a censor blocks together.
 /// [type] the outbound type, [subtitle] as [happSubtitle] writes it ("VLESS / TCP / REALITY | JSON").
