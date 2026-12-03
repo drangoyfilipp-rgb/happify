@@ -5,6 +5,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_machine.dart';
 import 'package:hiddify/features/happ/reliability/happ_notify_rules.dart';
@@ -448,5 +450,16 @@ void main() {
       expect(happGeminiRunning('p'), isFalse);
       expect(container.read(happGeminiPending), isEmpty);
     });
+  });
+
+  test('the start-up cleanup of the old Gemini check keeps the mode and the results', () async {
+    SharedPreferences.setMockInitialValues({
+      'happify_gemini_0b9c1d2e': 'old',
+      happGeminiModeKey: true,
+      happGeminiCachePrefKey: '{}',
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await happRemoveObsoletePrefs(prefs);
+    expect(prefs.getKeys(), {happGeminiModeKey, happGeminiCachePrefKey});
   });
 }

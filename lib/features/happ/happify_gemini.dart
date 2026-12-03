@@ -283,7 +283,8 @@ HappGeminiResult? happGeminiOf(Map<String, HappGeminiResult> cache, String profi
 
 /// Where the results are kept between app starts (the Gemini mode and its failover need them
 /// after Android restarted the app; the list shows only the last 15 minutes).
-const happGeminiCachePrefKey = 'happify_gemini_cache';
+/// Not «happify_gemini_…»: happRemoveObsoletePrefs drops those at start.
+const happGeminiCachePrefKey = 'happify_gem_results';
 
 /// How long a kept result is worth keeping at all.
 const happGeminiKeepFor = Duration(hours: 6);

@@ -58,13 +58,17 @@ abstract class HappifyPrefs {
   /// top left on the home screen opens the settings, as in Happ).
   /// Режим «Gemini» (the quick settings' «Обычный | Gemini»): only servers Gemini works through are
   /// picked — by the failover, by the Gemini watchdog, on entering the mode. Off: no Gemini checks.
-  static final geminiMode = PreferencesNotifier.create<bool, bool>("happify_gemini_mode", false);
+  static final geminiMode = PreferencesNotifier.create<bool, bool>(happGeminiModeKey, false);
 
   static final uiLayout = PreferencesNotifier.create<String, String>("happify_ui_layout", "bottom");
 }
 
+/// The Gemini mode's key. Not «happify_gemini_…»: [happRemoveObsoletePrefs] drops those at start.
+const happGeminiModeKey = 'happify_gmode';
+
 /// What removed features left in the preferences: the per-subscription results of the old AI
 /// service check ("happify_gemini_<profile id>"). Dropped at start; nothing reads them any more.
+/// The keys of today's features never start so ([happGeminiModeKey], «happify_gem_results»).
 Future<void> happRemoveObsoletePrefs(SharedPreferences prefs) async {
   for (final key in prefs.getKeys().toList()) {
     if (key.startsWith('happify_gemini_')) await prefs.remove(key);
