@@ -53,8 +53,10 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
         flutterEngine.plugins.add(HappifyChannel())
         // Happify «Мимо VPN» from the VPN notification, when it started the app: kept until the
         // Flutter side asks for it
-        if (intent?.getStringExtra(HappifyChannel.EXTRA_ACTION) == HappifyChannel.ACTION_BYPASS) {
-            HappifyChannel.pendingAction = HappifyChannel.ACTION_BYPASS
+        // and «Лучший для Gemini» from the app shortcut
+        val started = intent?.getStringExtra(HappifyChannel.EXTRA_ACTION)
+        if (started != null && started in HappifyChannel.ACTIONS) {
+            HappifyChannel.pendingAction = started
             intent?.removeExtra(HappifyChannel.EXTRA_ACTION)
         }
 //        flutterEngine.plugins.add(GroupsChannel(lifecycleScope))
@@ -69,9 +71,10 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
     // Happify «Мимо VPN» from the VPN notification while the app is running
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getStringExtra(HappifyChannel.EXTRA_ACTION) == HappifyChannel.ACTION_BYPASS) {
+        val action = intent.getStringExtra(HappifyChannel.EXTRA_ACTION)
+        if (action != null && action in HappifyChannel.ACTIONS) {
             intent.removeExtra(HappifyChannel.EXTRA_ACTION)
-            HappifyChannel.deliverAction(HappifyChannel.ACTION_BYPASS)
+            HappifyChannel.deliverAction(action)
         }
     }
 

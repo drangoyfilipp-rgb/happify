@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- targetPackage is the applicationId (su.happify.app): with Hiddify's old one the launcher
+         could not start these -->
     <shortcut
         android:icon="@mipmap/ic_launcher"
         android:shortcutId="toggle"
@@ -8,6 +10,20 @@
         <intent
             android:action="android.intent.action.MAIN"
             android:targetClass="com.hiddify.hiddify.ShortcutActivity"
-            android:targetPackage="app.hiddify.com" />
+            android:targetPackage="su.happify.app" />
+    </shortcut>
+    <shortcut
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="gemini"
+        android:shortcutLongLabel="@string/gemini_best_long"
+        android:shortcutShortLabel="@string/gemini_best">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.hiddify.hiddify.MainActivity"
+            android:targetPackage="su.happify.app">
+            <extra
+                android:name="happify_action"
+                android:value="gemini" />
+        </intent>
     </shortcut>
 </shortcuts>

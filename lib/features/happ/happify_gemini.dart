@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_home.dart';
@@ -280,8 +281,46 @@ HappGeminiResult? happGeminiOf(Map<String, HappGeminiResult> cache, String profi
   return r;
 }
 
-/// The results of the last 15 minutes, in memory.
-final happGeminiCache = StateProvider<Map<String, HappGeminiResult>>((ref) => const {});
+/// Where the results are kept between app starts (the Gemini mode and its failover need them
+/// after Android restarted the app; the list shows only the last 15 minutes).
+const happGeminiCachePrefKey = 'happify_gemini_cache';
+
+/// How long a kept result is worth keeping at all.
+const happGeminiKeepFor = Duration(hours: 6);
+
+/// The results as kept in the prefs: key → [verdict, ping, ms since epoch]; older than
+/// [happGeminiKeepFor] left out.
+String happGeminiEncode(Map<String, HappGeminiResult> cache, DateTime now) => jsonEncode({
+  for (final e in cache.entries)
+    if (now.difference(e.value.at) <= happGeminiKeepFor)
+      e.key: [e.value.verdict.name, e.value.ping, e.value.at.millisecondsSinceEpoch],
+});
+
+Map<String, HappGeminiResult> happGeminiDecode(String? raw, DateTime now) {
+  if (raw == null || raw.isEmpty) return const {};
+  try {
+    final json = jsonDecode(raw);
+    if (json is! Map) return const {};
+    final out = <String, HappGeminiResult>{};
+    for (final e in json.entries) {
+      final v = e.value;
+      if (e.key is! String || v is! List || v.length != 3) continue;
+      final verdict = HappGeminiVerdict.values.where((x) => x.name == v[0]).firstOrNull;
+      if (verdict == null || v[1] is! int || v[2] is! int) continue;
+      final at = DateTime.fromMillisecondsSinceEpoch(v[2] as int);
+      if (now.difference(at) > happGeminiKeepFor || at.isAfter(now.add(const Duration(minutes: 5)))) continue;
+      out[e.key as String] = (verdict: verdict, ping: v[1] as int, at: at);
+    }
+    return out;
+  } catch (_) {
+    return const {};
+  }
+}
+
+/// The results (the list shows the last 15 minutes of them), kept between app starts.
+final happGeminiCache = StateProvider<Map<String, HappGeminiResult>>(
+  (ref) => happGeminiDecode(ref.read(sharedPreferencesProvider).valueOrNull?.getString(happGeminiCachePrefKey), DateTime.now()),
+);
 
 /// The servers being checked now, per profile id.
 final happGeminiPending = StateProvider<Map<String, Set<String>>>((ref) => const {});
@@ -315,7 +354,10 @@ void _pending(ProviderContainer ref, String profileId, Set<String>? tags) {
 }
 
 void _store(ProviderContainer ref, String profileId, String tag, HappGeminiResult result) {
-  ref.read(happGeminiCache.notifier).state = {...ref.read(happGeminiCache), happGeminiKey(profileId, tag): result};
+  final next = {...ref.read(happGeminiCache), happGeminiKey(profileId, tag): result};
+  ref.read(happGeminiCache.notifier).state = next;
+  final prefs = ref.read(sharedPreferencesProvider).valueOrNull;
+  if (prefs != null) unawaited(prefs.setString(happGeminiCachePrefKey, happGeminiEncode(next, DateTime.now())));
   final p = ref.read(happGeminiPending)[profileId];
   // the card stays «checking» until the run ends (and sorts), even with nothing left
   if (p != null) ref.read(happGeminiPending.notifier).state = {...ref.read(happGeminiPending), profileId: {...p}..remove(tag)};
@@ -572,17 +614,31 @@ Future<HappGeminiResult> happGeminiFullCheck({
 String _secretOf(ProviderContainer ref) =>
     ref.read(ConfigOptions.localProxyAuth) ? ref.read(ConfigOptions.lanSharingPassword) : '';
 
-final _inFlight = <String>{};
+/// The subscriptions a Gemini check runs on now: one at a time each (a row's swipe during the
+/// whole card's check, the watchdog's search during either), or one's end cleared the other's
+/// «checking» and counter.
+final _busyProfiles = <String>{};
 
 /// Whether a check of [profileId] runs now.
-bool happGeminiRunning(String profileId) => _inFlight.any((k) => k.startsWith('$profileId|'));
+bool happGeminiRunning(String profileId) => _busyProfiles.contains(profileId);
+
+/// Takes [profileId] for a check of its own (the watchdog, «Подключить лучший»); false when one runs.
+bool happGeminiLock(String profileId) => _busyProfiles.add(profileId);
+
+/// Gives [profileId] back, with its «checking» cleared.
+void happGeminiUnlock(ProviderContainer ref, String profileId) {
+  _busyProfiles.remove(profileId);
+  _pending(ref, profileId, null);
+}
 
 /// «Лучшие для Gemini» on a subscription card ([only]: one server, from its row's swipe). The rows
 /// are sorted once, at the end, when the whole subscription was checked. True when it ran.
 Future<bool> happGeminiTest(BuildContext context, ProfileEntity profile, {String? only, bool quiet = false}) async {
   final ref = ProviderScope.containerOf(context, listen: false);
-  final runKey = '${profile.id}|${only ?? '*'}';
-  if (!_inFlight.add(runKey)) return false;
+  if (!_busyProfiles.add(profile.id)) {
+    _snack(context, 'Gemini уже проверяется, подождите немного', 'Gemini is being checked, wait a moment');
+    return false;
+  }
   var done = false;
   try {
     final status = ref.read(connectionNotifierProvider).valueOrNull;
@@ -599,7 +655,7 @@ Future<bool> happGeminiTest(BuildContext context, ProfileEntity profile, {String
     // a server pick in flight goes first (≤5 s)
     await HappSwitchActivity.waitIdle();
     if (connected) {
-      done = context.mounted && await happGeminiConnected(ref, profile.id, only: only, context: context);
+      done = context.mounted && await happGeminiConnected(ref, profile.id, only: only, context: context, lock: false);
     } else {
       done = context.mounted && await _offline(context, ref, profile, only, active);
     }
@@ -625,7 +681,7 @@ Future<bool> happGeminiTest(BuildContext context, ProfileEntity profile, {String
     }
     return done;
   } finally {
-    _inFlight.remove(runKey);
+    _busyProfiles.remove(profile.id);
     _pending(ref, profile.id, null);
   }
 }
@@ -634,6 +690,24 @@ Future<bool> happGeminiTest(BuildContext context, ProfileEntity profile, {String
 /// other one is probed through the core's API, six at a time, its probes at once. True when it
 /// ran to its end with the same subscription connected.
 Future<bool> happGeminiConnected(
+  ProviderContainer ref,
+  String profileId, {
+  String? only,
+  BuildContext? context,
+  Set<String> skip = const {},
+  bool lock = true,
+}) async {
+  if (!lock) return _connectedRun(ref, profileId, only: only, context: context, skip: skip);
+  if (!_busyProfiles.add(profileId)) return false;
+  try {
+    return await _connectedRun(ref, profileId, only: only, context: context, skip: skip);
+  } finally {
+    _busyProfiles.remove(profileId);
+    _pending(ref, profileId, null);
+  }
+}
+
+Future<bool> _connectedRun(
   ProviderContainer ref,
   String profileId, {
   String? only,

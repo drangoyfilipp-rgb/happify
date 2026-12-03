@@ -2,6 +2,8 @@
 <resources>
     <string name="stop">Stop</string>
     <string name="quick_toggle">Toggle</string>
+    <string name="gemini_best">Best for Gemini</string>
+    <string name="gemini_best_long">Connect the best server for Gemini</string>
     <string name="status_starting">Connecting…</string>
     <string name="status_started">Connected</string>
     <string name="mode_vpn">VPN</string>

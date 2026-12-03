@@ -61,6 +61,27 @@ class HappSwipeRow extends HookWidget {
       return () => open.removeListener(other);
     }, [id]);
 
+    // the action went away while the row was open (the server became the active one: no trash
+    // for it; a group): closed, or it stayed shifted with nothing to tap and ignored every tap
+    final hideGone = onHide == null;
+    final testGone = onTest == null;
+    useEffect(() {
+      if ((hideGone && slide.value < 0) || (testGone && slide.value > 0)) {
+        // after this frame: the controller's listeners rebuild this row
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!context.mounted) return;
+          if ((onHide == null && slide.value < 0) || (onTest == null && slide.value > 0)) slide.value = 0;
+          if (open.value == id && slide.value == 0) open.value = null;
+        });
+      }
+      return null;
+    }, [hideGone, testGone]);
+
+    // the row goes away while open: «one open at a time» forgets it
+    useEffect(() => () {
+      if (open.value == id) open.value = null;
+    }, [id]);
+
     // the list scrolls: closed
     final scroll = Scrollable.maybeOf(context)?.position.isScrollingNotifier;
     useEffect(() {

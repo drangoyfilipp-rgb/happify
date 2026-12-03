@@ -173,7 +173,10 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
       // one native core that is not safe to call concurrently (it can hang).
       for (final profile in toUpdate) {
         await ref.read(updateProfileNotifierProvider(profile.id).notifier).updateProfile(profile, isBulk: true);
-        if (ref.read(updateProfileNotifierProvider(profile.id)).hasError) {
+        final after = ref.read(updateProfileNotifierProvider(profile.id));
+        // Happify: the user's own «Обновить» runs (or replaced this one): that one tells, not this
+        if (after.isLoading) continue;
+        if (after.hasError) {
           failedNames.add(profile.name);
           failing.putIfAbsent(profile.id, () => now);
         } else {

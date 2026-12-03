@@ -94,11 +94,18 @@ class HappifyLifecycle extends HookConsumerWidget {
     useEffect(() {
       final sub = HappPlatform.actions.listen((action) {
         if (action == 'bypass') unawaited(happShowBypassPicker());
+        if (action == happGeminiShortcutAction) unawaited(happGeminiBestFromShortcut());
       });
       // asked for while the app was starting
       unawaited(
         Future<void>.delayed(const Duration(milliseconds: 800), () async {
-          if (await HappPlatform.takePendingAction() == 'bypass') await happShowBypassPicker();
+          final pending = await HappPlatform.takePendingAction();
+          if (pending == 'bypass') await happShowBypassPicker();
+          if (pending == happGeminiShortcutAction) {
+            // the subscriptions and the core list load first
+            await Future<void>.delayed(const Duration(milliseconds: 1500));
+            await happGeminiBestFromShortcut();
+          }
         }),
       );
       return sub.cancel;

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
@@ -415,5 +416,37 @@ void main() {
     final ids = {for (final t in HappNotifyType.values) t.idFor()};
     expect(ids.length, HappNotifyType.values.length);
     expect(HappNotifyType.values.last, HappNotifyType.geminiSwitched, reason: 'appended: the others keep their ids');
+  });
+
+  group('build-105 review fixes', () {
+    test('Gemini results survive an app restart (6 h), garbage is ignored', () {
+      final now = DateTime(2026, 12, 3, 18);
+      final cache = {
+        happGeminiKey('p', 'a'): _r(HappGeminiVerdict.blocked, 120, now.subtract(const Duration(hours: 1))),
+        happGeminiKey('p', 'b'): _r(HappGeminiVerdict.ok, 80, now),
+        happGeminiKey('p', 'old'): _r(HappGeminiVerdict.ok, 80, now.subtract(const Duration(hours: 7))),
+      };
+      final back = happGeminiDecode(happGeminiEncode(cache, now), now);
+      expect(back.length, 2);
+      expect(back[happGeminiKey('p', 'a')]?.verdict, HappGeminiVerdict.blocked);
+      expect(back[happGeminiKey('p', 'b')]?.ping, 80);
+      expect(happGeminiDecode('not json', now), isEmpty);
+      expect(happGeminiDecode('{"x":["nope",1,2]}', now), isEmpty);
+      expect(happGeminiDecode(null, now), isEmpty);
+    });
+
+    test('one Gemini check per subscription at a time; the lock is given back with «checking» cleared', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      expect(happGeminiLock('p'), isTrue);
+      expect(happGeminiRunning('p'), isTrue);
+      expect(happGeminiLock('p'), isFalse, reason: 'a second check waits');
+      expect(happGeminiLock('q'), isTrue, reason: 'another subscription is free');
+      container.read(happGeminiPending.notifier).state = {'p': {'a'}};
+      happGeminiUnlock(container, 'p');
+      happGeminiUnlock(container, 'q');
+      expect(happGeminiRunning('p'), isFalse);
+      expect(container.read(happGeminiPending), isEmpty);
+    });
   });
 }

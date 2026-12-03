@@ -45,10 +45,14 @@ class HappifyHomeServers extends HookConsumerWidget {
     final hidden = happHiddenServers(prefs, profileId);
     final profile = ref.watch(activeProfileProvider).valueOrNull;
 
+    // the app's container: the snackbar's «Отменить» and an await may outlive this widget, and a
+    // widget's ref used after it is gone throws
+    final app = ProviderScope.containerOf(context, listen: false);
+
     /// «Скрыть» by a swipe, with «Отменить» for 4 s (as on the subscription card).
     Future<void> hide(String tag) async {
       await happSetHiddenServers(prefs, profileId, {...happHiddenServers(prefs, profileId), tag});
-      ref.read(happHiddenRevision.notifier).state++;
+      app.read(happHiddenRevision.notifier).state++;
       if (!context.mounted) return;
       ScaffoldMessenger.maybeOf(context)
         ?..hideCurrentSnackBar()
@@ -60,7 +64,7 @@ class HappifyHomeServers extends HookConsumerWidget {
               label: hr(context, 'Отменить', 'Undo'),
               onPressed: () async {
                 await happSetHiddenServers(prefs, profileId, happHiddenServers(prefs, profileId)..remove(tag));
-                ref.read(happHiddenRevision.notifier).state++;
+                app.read(happHiddenRevision.notifier).state++;
               },
             ),
           ),
@@ -127,8 +131,8 @@ class HappifyHomeServers extends HookConsumerWidget {
                     picked.value = s.tag;
                     await prefs?.setString(key, s.tag);
                     await prefs?.setString(happifyPickNextKey, '$profileId\n${s.tag}');
-                    await ref.read(Preferences.startedByUser.notifier).update(true);
-                    await ref.read(connectionNotifierProvider.notifier).mayConnect();
+                    await app.read(Preferences.startedByUser.notifier).update(true);
+                    await app.read(connectionNotifierProvider.notifier).mayConnect();
                   },
           ),
           ),

@@ -43,6 +43,10 @@ class HappifyChannel : FlutterPlugin, MethodChannel.MethodCallHandler {
         const val EXTRA_ACTION = "happify_action"
         const val ACTION_BYPASS = "bypass"
 
+        /** The app shortcut «Лучший для Gemini». */
+        const val ACTION_GEMINI = "gemini"
+        val ACTIONS = setOf(ACTION_BYPASS, ACTION_GEMINI)
+
         @Volatile
         var instance: HappifyChannel? = null
 

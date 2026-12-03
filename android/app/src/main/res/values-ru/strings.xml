@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="gemini_best">Лучший для Gemini</string>
+    <string name="gemini_best_long">Подключить лучший сервер для Gemini</string>
+</resources>

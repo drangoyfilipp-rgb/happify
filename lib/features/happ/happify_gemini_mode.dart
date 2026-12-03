@@ -5,6 +5,7 @@ import 'package:hiddify/core/localization/locale_preferences.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
+import 'package:hiddify/core/router/go_router/go_router_notifier.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_home.dart';
@@ -374,7 +375,7 @@ class HappGeminiWatchdog with InfraLogger {
 
   Future<void> _check({bool entering = false}) async {
     if (!_stillHere) return;
-    if (_busy || HappSwitchActivity.busy || happGeminiRunning(profileId)) {
+    if (_busy || HappSwitchActivity.busy) {
       _schedule(const Duration(seconds: 30), entering: entering);
       return;
     }
@@ -384,7 +385,12 @@ class HappGeminiWatchdog with InfraLogger {
       _schedule(watch.interval);
       return;
     }
+    if (!happGeminiLock(profileId)) {
+      _schedule(const Duration(seconds: 30), entering: entering);
+      return;
+    }
     _busy = true;
+    var locked = true;
     var next = watch.interval;
     try {
       final current = group.selected;
@@ -411,6 +417,9 @@ class HappGeminiWatchdog with InfraLogger {
       loggy.debug('gemini watchdog: [$current] ${r.verdict.name} → ${action.name}');
       next = watch.nextIn(action, DateTime.now());
       if (action == HappGeminiWatchAction.replace) {
+        // the search takes the subscription itself
+        happGeminiUnlock(ref.container, profileId);
+        locked = false;
         await happGeminiSwitchToBest(ref.container, profileId, from: current, epoch: () => _epoch == epoch, onPick: (t) => _ownPick = t);
         watch.onServerChanged();
         next = watch.interval;
@@ -418,6 +427,7 @@ class HappGeminiWatchdog with InfraLogger {
     } catch (e, st) {
       loggy.warning('gemini watchdog: check failed', e, st);
     } finally {
+      if (locked) happGeminiUnlock(ref.container, profileId);
       _busy = false;
       _schedule(next);
     }
@@ -442,6 +452,22 @@ Future<String?> happGeminiSwitchToBest(
   void Function(String tag)? onPick,
   bool notify = true,
 }) async {
+  if (!happGeminiLock(profileId)) return null;
+  try {
+    return await _switchToBest(ref, profileId, from: from, epoch: epoch, onPick: onPick, notify: notify);
+  } finally {
+    happGeminiUnlock(ref, profileId);
+  }
+}
+
+Future<String?> _switchToBest(
+  ProviderContainer ref,
+  String profileId, {
+  required String? from,
+  bool Function()? epoch,
+  void Function(String tag)? onPick,
+  bool notify = true,
+}) async {
   bool live() =>
       ref.read(serviceRunningProvider) &&
       ref.read(activeProfileProvider).valueOrNull?.id == profileId &&
@@ -456,7 +482,7 @@ Future<String?> happGeminiSwitchToBest(
   ];
   var candidates = happGeminiCandidates(ref.read(happGeminiCache), profileId, tags, DateTime.now(), exclude: {if (from != null) from});
   if (candidates.isEmpty) {
-    await happGeminiConnected(ref, profileId, skip: {if (from != null) from});
+    await happGeminiConnected(ref, profileId, skip: {if (from != null) from}, lock: false);
     if (!live()) return null;
     candidates = happGeminiCandidates(ref.read(happGeminiCache), profileId, tags, DateTime.now(), exclude: {if (from != null) from});
   }
@@ -629,6 +655,19 @@ Future<void> happGeminiConnectBest(BuildContext context, ProfileEntity profile) 
   } finally {
     _connectingBest.remove(profile.id);
   }
+}
+
+/// The app shortcut «Лучший для Gemini» (long-press on the app icon): the active subscription's best
+/// Gemini server, connected or switched to.
+const happGeminiShortcutAction = 'gemini';
+
+Future<void> happGeminiBestFromShortcut() async {
+  final context = rootNavKey.currentContext;
+  if (context == null || !context.mounted) return;
+  final ref = ProviderScope.containerOf(context, listen: false);
+  final profile = ref.read(activeProfileProvider).valueOrNull;
+  if (profile == null) return;
+  await happGeminiConnectBest(context, profile);
 }
 
 /// Turns the Gemini mode on or off. On while connected: the watchdog checks the server in use at

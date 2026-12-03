@@ -149,10 +149,14 @@ class UpdateProfileNotifier extends _$UpdateProfileNotifier with AppLogger {
     ref.disposeDelay(const Duration(minutes: 1));
     ref.onDispose(() {
       _resetTimer?.cancel();
+      _watchdog?.cancel();
       _cancelToken?.cancel();
     });
     return const AsyncData(null);
   }
+
+  /// Happify: calls a hanging download off (see [updateProfile]); stopped with the provider.
+  Timer? _watchdog;
 
   ProfileRepository get _profilesRepo => ref.read(profileRepositoryProvider).requireValue;
 
@@ -193,7 +197,8 @@ class UpdateProfileNotifier extends _$UpdateProfileNotifier with AppLogger {
     // Happify: a download that hangs (the tunnel's server died, the panel never answers) is called
     // off: the old config stays and the card's spinner never spins forever
     var timedOut = false;
-    final watchdog = Timer(happSubUpdateTimeout, () {
+    _watchdog?.cancel();
+    final watchdog = _watchdog = Timer(happSubUpdateTimeout, () {
       timedOut = true;
       cancelToken.cancel('timeout');
     });
