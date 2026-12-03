@@ -56,6 +56,8 @@ final happFailoverRuntimeProvider = Provider<void>((ref) {
         clashApiPort: o.clashApiPort,
         webSecret: o.webSecret,
         connectionTestUrl: o.connectionTestUrl,
+        enableMixedPort: o.enableMixedPort,
+        mixedPort: o.mixedPort,
       ),
     ),
   );
@@ -76,6 +78,20 @@ final happFailoverRuntimeProvider = Provider<void>((ref) {
     profileId: profileId,
     api: HappClashApi(port: options.clashApiPort, secret: options.webSecret),
     testUrl: options.connectionTestUrl,
+    // the core's API not answering: the server in use is still probed, the way the apps' traffic
+    // goes (the local proxy port, through the selector), so a dead server never goes unnoticed
+    fallbackProbe: options.enableMixedPort
+        ? () async {
+            final secret = ref.read(ConfigOptions.localProxyAuth) ? ref.read(ConfigOptions.lanSharingPassword) : '';
+            final r = await happGeminiFetch(
+              options.connectionTestUrl,
+              port: options.mixedPort,
+              secret: secret,
+              timeout: const Duration(seconds: 4),
+            );
+            return r.status > 0;
+          }
+        : null,
   );
   // after this build: the runtime changes other providers, which no provider may do while it builds
   Future.microtask(runtime.start);
@@ -104,6 +120,9 @@ class HappFailoverRuntime with InfraLogger {
     @visibleForTesting Future<bool> Function()? onMobileData,
     @visibleForTesting this.warmEvery = const Duration(minutes: 3),
     @visibleForTesting this.backgroundChecks = true,
+    @visibleForTesting this.guardEvery = const Duration(seconds: 5),
+    @visibleForTesting this.busyMax = const Duration(minutes: 2),
+    this.fallbackProbe,
   }) : _onMobileData = onMobileData,
        machine = HappFailoverMachine(timing: timing, autoSwitch: ref.read(happFailoverPref)),
        _screenEvents = screenEvents,
@@ -122,6 +141,20 @@ class HappFailoverRuntime with InfraLogger {
 
   /// The background round and the network watch (off in tests that count the probes).
   final bool backgroundChecks;
+
+  /// Build-111: how often the guard looks that the loop is alive (a probe scheduled or a check
+  /// under way), and how long a check may run before the guard drops it and probes again.
+  final Duration guardEvery;
+  final Duration busyMax;
+
+  /// The server in use probed through the local proxy port, when the core's API does not answer:
+  /// true it answered, false not, null can not tell.
+  final Future<bool?> Function()? fallbackProbe;
+  Timer? _guard;
+  int _guardTicks = 0;
+  int? _busySinceTick;
+  int _busyToken = 0;
+  int _unavailableStreak = 0;
 
   /// How long the core may keep reporting the old server after this runtime switched: it reports
   /// the old one for 2–3 s, which is neither the user nor a change.
@@ -148,6 +181,24 @@ class HappFailoverRuntime with InfraLogger {
 
   /// A probe, a direct check or a search for a replacement is under way.
   bool _busy = false;
+
+  /// Marks a check under way; [_leave] with the token it returns ends it (a check the guard has
+  /// dropped meanwhile ends nothing).
+  int _enter() {
+    _busy = true;
+    _busySinceTick = _guardTicks;
+    return ++_busyToken;
+  }
+
+  void _leave(int token) {
+    if (token != _busyToken) return;
+    _busy = false;
+    _busySinceTick = null;
+  }
+
+  /// For tests: whether a check is under way.
+  @visibleForTesting
+  bool get busy => _busy;
 
   /// Bumped when the user picks a server: a check that began before is dropped.
   int _epoch = 0;
@@ -191,6 +242,8 @@ class HappFailoverRuntime with InfraLogger {
         if (!_disposed) machine.screenOn = on;
       }),
     );
+    // build-111: the loop never goes silent while connected (see [_onGuard])
+    _guard = Timer.periodic(guardEvery, (_) => _onGuard());
     if (!backgroundChecks) return;
     // the alive servers, verified ahead of need: soon after connecting, then every few minutes
     _warmTimer = Timer.periodic(warmEvery, (_) {
@@ -223,13 +276,43 @@ class HappFailoverRuntime with InfraLogger {
     _apply(machine.onTrouble(now: DateTime.now(), after: after));
   }
 
-  /// The app came back to the foreground: probe at once when the last probe is not fresh.
+  /// The app came back to the foreground (build-111): the server in use is probed at once unless
+  /// it was a moment ago, whatever happened meanwhile in the background (where Android may have
+  /// held the app's timers); a check that hung is dropped first.
   void onResume() {
     if (_disposed) return;
+    final now = DateTime.now();
     final last = machine.lastProbeAt;
-    if (last == null || DateTime.now().difference(last) >= machine.timing.screenOnStale) {
-      onTrouble(after: const Duration(milliseconds: 500));
+    if (last != null && now.difference(last) < const Duration(seconds: 5)) return;
+    loggy.debug('failover: the app is back, probing');
+    if (backgroundChecks && warm.due(now)) unawaited(refreshWarm());
+    final step = machine.onTrouble(now: now, after: const Duration(milliseconds: 500));
+    if (step != null) {
+      _apply(step);
+    } else if (!_busy && !(_timer?.isActive ?? false)) {
+      _apply(machine.recover(after: const Duration(milliseconds: 500)));
     }
+  }
+
+  /// Build-111, the guard: while connected, either a probe is scheduled or a check is under way.
+  /// A check that runs longer than [busyMax] is dropped (its late answer ignored), and a loop left
+  /// with nothing scheduled is started again: the failover can never stop checking for good.
+  void _onGuard() {
+    if (_disposed || !_started) return;
+    _guardTicks++;
+    final since = _busySinceTick;
+    if (_busy && since != null && guardEvery * (_guardTicks - since) >= busyMax) {
+      loggy.warning('failover: a check ran over ${busyMax.inSeconds} s, dropped; probing again');
+      _busy = false;
+      _busySinceTick = null;
+      _busyToken++;
+      _epoch++;
+      _apply(machine.recover());
+      return;
+    }
+    if (_busy || (_timer?.isActive ?? false)) return;
+    loggy.warning('failover: nothing scheduled (${machine.level.name}), probing again');
+    _apply(machine.level == HappLiveness.switching ? machine.recover() : HappFailoverStep(level: machine.level, probeIn: Duration.zero));
   }
 
   /// One background round over the subscription's servers (six at a time, 3 s each), the server in
@@ -264,6 +347,7 @@ class HappFailoverRuntime with InfraLogger {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
+    _guard?.cancel();
     _warmTimer?.cancel();
     _networkTimer?.cancel();
     for (final s in _subs) {
@@ -383,15 +467,12 @@ class HappFailoverRuntime with InfraLogger {
     final notifier = ref.read(happLivenessProvider.notifier);
     if (notifier.state == next) return;
     final enteringNoInternet = next.level == HappLiveness.noInternet && notifier.state.level != HappLiveness.noInternet;
+    if (notifier.state.level != next.level) {
+      loggy.info('failover: ${notifier.state.level.name} → ${next.level.name} on [${machine.current}]');
+    }
     notifier.state = next;
     final isRu = happIsRu(ref);
-    final note = switch (next.level) {
-      HappLiveness.noInternet => isRu ? 'Нет интернета' : 'No internet',
-      HappLiveness.switching => isRu ? 'Переключаю сервер…' : 'Switching server…',
-      HappLiveness.bad => isRu ? 'Сервер не отвечает' : 'Server not answering',
-      HappLiveness.warn => isRu ? 'Проверяю связь…' : 'Checking…',
-      _ => null,
-    };
+    final note = happLivenessNote(next.level, isRu: isRu);
     unawaited(HappPlatform.setLiveness(next.level, note: note));
     final last = _lastNoInternetNotice;
     if (enteringNoInternet && happNoInternetNotifyDue(last, DateTime.now())) {
@@ -417,7 +498,7 @@ class HappFailoverRuntime with InfraLogger {
       _timer = Timer(busyRetry, () => unawaited(_probe()));
       return;
     }
-    _busy = true;
+    final token = _enter();
     final epoch = _epoch;
     HappFailoverStep? step;
     var unavailable = false;
@@ -428,10 +509,25 @@ class HappFailoverRuntime with InfraLogger {
         // a recheck after a miss waits longer: a tunnel busy with a big download can answer a probe
         // slowly, and three quick misses would switch away and cut that download (build-42)
         delay = await api.delay(group.tag, url: testUrl, timeout: happProbeTimeout(machine.fails));
+        _unavailableStreak = 0;
       } on HappClashUnavailable catch (e) {
-        // the core's API did not answer (restarting, or a key it was not started with)
-        loggy.debug('failover: probe unavailable: $e');
-        unavailable = true;
+        // the core's API did not answer (restarting, or a key it was not started with): build-111,
+        // the server in use is probed through the local proxy port instead of nothing being learnt
+        _unavailableStreak++;
+        if (_unavailableStreak == 1 || _unavailableStreak % 10 == 0) {
+          loggy.warning('failover: the core\'s API does not answer ($e), ${_unavailableStreak}x');
+        }
+        bool? viaPort;
+        try {
+          viaPort = await fallbackProbe?.call();
+        } catch (_) {
+          viaPort = null;
+        }
+        if (viaPort == null) {
+          unavailable = true;
+        } else {
+          delay = viaPort ? 1 : null;
+        }
       }
       if (!unavailable && !_disposed && epoch == _epoch) {
         // the first miss: the candidates are made fresh meanwhile, so a switch needs no full probe
@@ -464,14 +560,15 @@ class HappFailoverRuntime with InfraLogger {
     } catch (e, st) {
       loggy.warning('failover: probe failed', e, st);
     }
-    _busy = false;
+    _leave(token);
     if (_disposed) return;
     if (step != null && epoch == _epoch) {
       _apply(step);
-    } else if (unavailable && machine.screenOn) {
-      // nothing learnt: try again later, only while someone looks
+    } else if (epoch == _epoch && (unavailable || step == null)) {
+      // nothing learnt: tried again later, the screen on or off (build-111: with the screen off it
+      // used to stop here for good)
       _timer?.cancel();
-      _timer = Timer(machine.timing.periodic, () => unawaited(_probe()));
+      _timer = Timer(machine.idleNext, () => unawaited(_probe()));
     }
   }
 
@@ -520,7 +617,7 @@ class HappFailoverRuntime with InfraLogger {
 
   Future<void> _checkDirect() async {
     if (_disposed) return;
-    _busy = true;
+    final token = _enter();
     final epoch = _epoch;
     var ok = false;
     try {
@@ -528,16 +625,21 @@ class HappFailoverRuntime with InfraLogger {
     } catch (e, st) {
       loggy.warning('failover: direct check failed', e, st);
     }
-    _busy = false;
+    _leave(token);
     if (_disposed || epoch != _epoch) return;
+    loggy.info('failover: [${machine.current}] does not answer; the internet without VPN ${ok ? 'works' : 'does not work either'}');
     _apply(machine.onDirect(ok: ok, now: DateTime.now()));
   }
 
   Future<void> _pickReplacement() async {
     final group = _group;
     final current = machine.current;
-    if (_disposed || group == null || current == null) return;
-    _busy = true;
+    if (_disposed || group == null || current == null) {
+      // never left in «switching» with nothing under way
+      if (!_disposed) _apply(machine.onReplacement(null, now: DateTime.now()));
+      return;
+    }
+    final token = _enter();
     final epoch = _epoch;
     ({String tag, bool protocolFallback})? choice;
     var geminiFallback = false;
@@ -637,7 +739,7 @@ class HappFailoverRuntime with InfraLogger {
     } catch (e, st) {
       loggy.warning('failover: looking for a replacement failed', e, st);
     }
-    _busy = false;
+    _leave(token);
     // the user picked a server meanwhile: theirs stays
     if (_disposed || epoch != _epoch || machine.current != current) return;
     loggy.info('failover: [$current] is down, moving to [${choice?.tag}] (another protocol: ${choice?.protocolFallback})');
@@ -718,6 +820,15 @@ class HappFailoverRuntime with InfraLogger {
     _apply(machine.switchFailed(previous: previous, previousIsGroup: previousIsGroup, now: DateTime.now()));
   }
 }
+
+/// What the VPN notification says under the server's name while something is wrong (null: all well).
+String? happLivenessNote(HappLiveness level, {required bool isRu}) => switch (level) {
+  HappLiveness.noInternet => isRu ? 'Нет интернета' : 'No internet',
+  HappLiveness.switching => isRu ? 'Сервер не отвечает — переключаю…' : 'Server not answering — switching…',
+  HappLiveness.bad => isRu ? 'Сервер не отвечает' : 'Server not answering',
+  HappLiveness.warn => isRu ? 'Проверка соединения…' : 'Checking the connection…',
+  _ => null,
+};
 
 /// How long a liveness probe waits: 4 s, 3 s for the quick rechecks after a miss (build-110: a dead
 /// server is found within seconds; two misses in a row are still needed, and the direct internet

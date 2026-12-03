@@ -2018,9 +2018,9 @@ Color happLightColor(HappLiveness level) => switch (level.light) {
 /// wrong, or while a reserve server is in use; null when all is well.
 String? happLivenessLine(BuildContext context, HappLivenessState state) => switch (state.level) {
   HappLiveness.noInternet => hr(context, 'Нет интернета', 'No internet'),
-  HappLiveness.switching => hr(context, 'Переключаю сервер…', 'Switching server…'),
+  HappLiveness.switching => hr(context, 'Сервер не отвечает — переключаю…', 'Server not answering — switching…'),
   HappLiveness.bad => hr(context, 'Сервер не отвечает', 'Server not answering'),
-  HappLiveness.warn => hr(context, 'Проверяю связь…', 'Checking the connection…'),
+  HappLiveness.warn => hr(context, 'Проверка соединения…', 'Checking the connection…'),
   HappLiveness.ok when state.movedTo != null => hr(
     context,
     'Резерв: ${happCleanName(state.movedTo!)}',

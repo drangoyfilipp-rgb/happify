@@ -106,12 +106,12 @@ void main() {
       expect(s.m.current, 'Прага');
     });
 
-    test('with the screen off and no internet nothing is scheduled', () {
+    test('build-111: with the screen off and no internet it is still checked, once a minute', () {
       final s = Sim();
       s.m.start(current: 'Прага', currentIsGroup: false);
       s.m.onScreen(on: false, now: s.now);
       s.failThreeTimes();
-      expect(s.m.onDirect(ok: false, now: s.now).probeIn, isNull);
+      expect(s.m.onDirect(ok: false, now: s.now).probeIn, const Duration(seconds: 60));
     });
 
     test('back to the preferred server after it answers 2 probes in a row', () {
@@ -278,14 +278,15 @@ void main() {
       expect(s.m.onPassiveSignal(now: s.now.add(const Duration(seconds: 30))), isNull, reason: 'a check is under way');
     });
 
-    test('screen off stops the periodic probe; screen on brings an early one', () {
+    test('build-111: screen off slows the periodic probe to once a minute; screen on brings an early one', () {
       final s = Sim();
       s.m.start(current: 'Прага', currentIsGroup: false);
       expect(s.probe(true).probeIn, const Duration(seconds: 30));
+      s.wait(const Duration(seconds: 10));
       final off = s.m.onScreen(on: false, now: s.now)!;
-      expect(off.probeIn, isNull);
-      s.wait(const Duration(seconds: 1));
-      expect(s.probe(true).probeIn, isNull, reason: 'no periodic probe with the screen off');
+      expect(off.probeIn, const Duration(seconds: 50), reason: 'a minute after the last probe');
+      s.wait(const Duration(seconds: 50));
+      expect(s.probe(true).probeIn, const Duration(seconds: 60), reason: 'the screen off: every minute, never none');
       s.wait(const Duration(minutes: 10));
       expect(s.m.onScreen(on: true, now: s.now)?.probeIn, const Duration(seconds: 1));
       // a failure with the screen off still gets its quick recheck
@@ -294,22 +295,24 @@ void main() {
       expect(s.m.onScreen(on: true, now: s.now), isNull, reason: 'the recheck keeps its time');
     });
 
-    test('screen off: nothing is scheduled on a timer once a check has ended', () {
-      // all dead, switching off, group refresh, no internet: no repeat while the screen is off
+    test('build-111: screen off — every state that ends a check is still checked again, once a minute', () {
+      // all dead, switching off, group refresh, no internet: before build-111 nothing was scheduled
+      // with the screen off, and the app stops reading the core's log in the background, so
+      // nothing ever came to check again
       final s = Sim();
       s.m.start(current: 'Прага', currentIsGroup: false);
       s.m.onScreen(on: false, now: s.now);
       s.failThreeTimes();
-      expect(s.m.onDirect(ok: false, now: s.now).probeIn, isNull, reason: 'no internet');
+      expect(s.m.onDirect(ok: false, now: s.now).probeIn, const Duration(seconds: 60), reason: 'no internet');
       s.failThreeTimes();
       s.m.onDirect(ok: true, now: s.now);
-      expect(s.m.onReplacement(null, now: s.now).probeIn, isNull, reason: 'no server answers');
+      expect(s.m.onReplacement(null, now: s.now).probeIn, const Duration(seconds: 60), reason: 'no server answers');
 
       final off = Sim(autoSwitch: false);
       off.m.start(current: 'Прага', currentIsGroup: false);
       off.m.onScreen(on: false, now: off.now);
       off.failThreeTimes();
-      expect(off.m.onDirect(ok: true, now: off.now).probeIn, isNull, reason: 'switching off');
+      expect(off.m.onDirect(ok: true, now: off.now).probeIn, const Duration(seconds: 60), reason: 'switching off');
 
       final g = Sim();
       g.m.start(current: 'lowest', currentIsGroup: true);
@@ -317,13 +320,46 @@ void main() {
       g.failThreeTimes();
       final refresh = g.m.onDirect(ok: true, now: g.now);
       expect(refresh.refreshGroup, isTrue);
-      expect(refresh.probeIn, isNull, reason: 'the group is retested, not polled');
+      expect(refresh.probeIn, const Duration(seconds: 60));
 
       // the screen on again: the same states recheck on their timer
       final on = Sim();
       on.m.start(current: 'Прага', currentIsGroup: false);
       on.failThreeTimes();
       expect(on.m.onDirect(ok: false, now: on.now).probeIn, const Duration(seconds: 30));
+    });
+
+    test('build-111 root cause: a server that dies with the screen off is found with no event at all', () {
+      final s = Sim();
+      s.m.start(current: 'Прага', currentIsGroup: false);
+      s.m.onScreen(on: false, now: s.now);
+      // all well: the next look is on a timer, not left to the core's log (unread in the background)
+      final ok = s.probe(true);
+      expect(ok.probeIn, isNotNull);
+      s.wait(ok.probeIn!);
+      // Прага died meanwhile: two misses, the internet works, a replacement is looked for
+      final direct = s.failThreeTimes();
+      expect(direct.level, HappLiveness.bad);
+      final pick = s.m.onDirect(ok: true, now: s.now);
+      expect(pick.pickReplacement, isTrue);
+      expect(s.apply(s.m.onReplacement('Хельсинки', now: s.now))?.switchTo, 'Хельсинки');
+    });
+
+    test('build-111: recover() leaves «switching» and probes again', () {
+      final s = Sim();
+      s.m.start(current: 'Прага', currentIsGroup: false);
+      s.failThreeTimes();
+      expect(s.m.onDirect(ok: true, now: s.now).pickReplacement, isTrue);
+      expect(s.m.level, HappLiveness.switching);
+      // the search never ended: the events that start a probe all wait for it
+      expect(s.m.onTrouble(now: s.now), isNull);
+      expect(s.m.onScreen(on: true, now: s.now), isNull);
+      final step = s.m.recover();
+      expect(step.probeIn, Duration.zero);
+      expect(s.m.level, HappLiveness.warn);
+      expect(s.m.fails, 0);
+      expect(s.m.isBad('Прага', s.now), isTrue, reason: 'the dead server stays marked');
+      expect(s.m.onTrouble(now: s.now), isNotNull, reason: 'events work again');
     });
 
     test('a server the core selected by itself is in use, never the user\'s choice', () {

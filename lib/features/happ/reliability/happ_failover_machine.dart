@@ -4,9 +4,11 @@
 //
 // The scheme, as agreed with the user:
 // - a probe = an HTTP 204 request through the server in use (the core's URL test);
-// - every 60 s while the screen is on; with the screen off never on a timer, only when the apps'
-//   own connections start failing (a passive signal from the core's log) or something happens
-//   (a connection, a switch): such a check runs to its end (the rechecks of a failure), then stops;
+// - every 30 s while the screen is on, every [HappFailoverTiming.periodicScreenOff] with the screen
+//   off (build-111: before, the screen off meant no timer at all and only the core's log could start
+//   a check — and the app stops reading that log once it leaves the screen, so a server that died
+//   in the background was never checked); the apps' own failing connections (a passive signal
+//   from the core's log) and events (a connection, a switch, the network, the app back) check at once;
 // - a failed probe is checked again after 10 s; three in a row (~30 s) and the internet is
 //   checked without the tunnel: it works → the best live server of the same subscription (another
 //   protocol, Reality first, when every server of this one fails); it does not → «нет интернета»,
@@ -56,6 +58,7 @@ class HappFailoverTiming {
     // rechecked every 2.5 s (3 s timeout), two misses in a row + the direct internet working ⇒ the
     // switch, to a candidate verified in the background beforehand (HappWarmList)
     this.periodic = const Duration(seconds: 30),
+    this.periodicScreenOff = const Duration(seconds: 60),
     this.recheck = const Duration(milliseconds: 2500),
     this.afterConnect = const Duration(seconds: 5),
     this.verifySwitch = const Duration(seconds: 3),
@@ -78,6 +81,9 @@ class HappFailoverTiming {
   });
 
   final Duration periodic;
+
+  /// The pace with the screen off (build-111): never «no timer», which left a dead server unchecked.
+  final Duration periodicScreenOff;
   final Duration recheck;
   final Duration afterConnect;
   final Duration verifySwitch;
@@ -192,6 +198,12 @@ class HappFailoverMachine {
 
   bool get onPreferred => current != null && current == preferred;
 
+  /// The next look when nothing is wrong: the screen's pace, never none.
+  Duration get idleNext => screenOn ? timing.periodic : timing.periodicScreenOff;
+
+  /// The wait [d] after a failure state; with the screen off at least the slower pace.
+  Duration _paced(Duration d) => screenOn ? d : (d > timing.periodicScreenOff ? d : timing.periodicScreenOff);
+
   /// Connected: [current] is what the core has selected, [preferred] what the user picked last.
   HappFailoverStep start({required String current, required bool currentIsGroup, String? preferred, bool? preferredIsGroup}) {
     this.current = current;
@@ -279,7 +291,7 @@ class HappFailoverMachine {
       }
       return HappFailoverStep(
         level: level,
-        probeIn: screenOn ? timing.periodic : null,
+        probeIn: idleNext,
         probePreferred: canReturn(now),
       );
     }
@@ -308,12 +320,12 @@ class HappFailoverMachine {
       // nothing a server could fix: wait for the network
       level = HappLiveness.noInternet;
       fails = 0;
-      return HappFailoverStep(level: level, probeIn: screenOn ? timing.noInternetRecheck : null);
+      return HappFailoverStep(level: level, probeIn: _paced(timing.noInternetRecheck));
     }
     if (!autoSwitch) {
       level = HappLiveness.bad;
       fails = 0;
-      return HappFailoverStep(level: level, probeIn: screenOn ? timing.allDeadRecheck : null);
+      return HappFailoverStep(level: level, probeIn: _paced(timing.allDeadRecheck));
     }
     if (currentIsGroup) {
       // lowest and balance pick inside themselves: the core is asked to test again, never overridden
@@ -321,7 +333,7 @@ class HappFailoverMachine {
       level = HappLiveness.warn;
       final refresh = lastGroupRefresh == null || now.difference(lastGroupRefresh!) >= timing.groupRefreshGap;
       if (refresh) lastGroupRefresh = now;
-      return HappFailoverStep(level: level, probeIn: screenOn ? timing.recheck : null, refreshGroup: refresh);
+      return HappFailoverStep(level: level, probeIn: _paced(timing.recheck), refreshGroup: refresh);
     }
     final failed = current;
     if (failed != null) badUntil[failed] = now.add(timing.badServerFor);
@@ -337,7 +349,7 @@ class HappFailoverMachine {
       level = HappLiveness.bad;
       verifying = false;
       hops = 0;
-      return HappFailoverStep(level: level, probeIn: screenOn ? timing.allDeadRecheck : null);
+      return HappFailoverStep(level: level, probeIn: _paced(timing.allDeadRecheck));
     }
     if (onPreferred) {
       autoSince = now;
@@ -369,7 +381,7 @@ class HappFailoverMachine {
     if (hops >= timing.maxHops || !autoSwitch) {
       hops = 0;
       level = HappLiveness.bad;
-      return HappFailoverStep(level: level, probeIn: screenOn ? timing.allDeadRecheck : null);
+      return HappFailoverStep(level: level, probeIn: _paced(timing.allDeadRecheck));
     }
     level = HappLiveness.switching;
     return HappFailoverStep(level: level, pickReplacement: true);
@@ -423,13 +435,16 @@ class HappFailoverMachine {
     return HappFailoverStep(level: level, probeIn: Duration.zero);
   }
 
-  /// The screen went on or off. Off: no periodic probes (a check under way still finishes). On: a
+  /// The screen went on or off. Off: the slower pace (a check under way still finishes). On: a
   /// probe soon, if the last one is old. Null: no change to what is scheduled.
   HappFailoverStep? onScreen({required bool on, required DateTime now}) {
     screenOn = on;
     if (fails > 0 || level == HappLiveness.switching) return null;
-    if (!on) return HappFailoverStep(level: level);
     final last = lastProbeAt;
+    if (!on) {
+      final left = last == null ? timing.periodicScreenOff : timing.periodicScreenOff - now.difference(last);
+      return HappFailoverStep(level: level, probeIn: left.isNegative ? Duration.zero : left);
+    }
     if (last == null || now.difference(last) >= timing.screenOnStale) {
       return HappFailoverStep(level: level, probeIn: const Duration(seconds: 1));
     }
@@ -442,6 +457,18 @@ class HappFailoverMachine {
   HappFailoverStep? onTrouble({required DateTime now, Duration? after}) {
     if (level == HappLiveness.switching || fails > 0) return null;
     return HappFailoverStep(level: level, probeIn: after ?? timing.networkSettle);
+  }
+
+  /// A check that never ended (build-111: the runtime's guard gave up waiting for it), or the app
+  /// back with no check pending: the state of the outage is dropped and the server in use is probed
+  /// [after]. The servers marked bad stay marked.
+  HappFailoverStep recover({Duration after = Duration.zero}) {
+    fails = 0;
+    preferredOk = 0;
+    verifying = false;
+    hops = 0;
+    if (level == HappLiveness.switching) level = HappLiveness.warn;
+    return HappFailoverStep(level: level, probeIn: after);
   }
 
   /// Whether [tag] failed recently.

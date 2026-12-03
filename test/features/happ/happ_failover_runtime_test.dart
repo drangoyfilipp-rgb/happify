@@ -48,9 +48,18 @@ class _Api extends HappClashApi {
   final calls = <String>[];
   final hold = <String, Completer<int?>>{};
 
+  /// The API itself does not answer (build-111 tests).
+  bool unavailable = false;
+
   @override
-  Future<int?> delay(String tag, {required String url, Duration timeout = const Duration(seconds: 5)}) {
+  Future<int?> delay(
+    String tag, {
+    required String url,
+    Duration timeout = const Duration(seconds: 5),
+    Future<void>? cancel,
+  }) {
     calls.add(tag);
+    if (unavailable) return Future.error(const HappClashUnavailable('test'));
     return hold[tag]?.future ?? Future.value(100);
   }
 
@@ -250,25 +259,89 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('screen off: no probe on a timer, only events', (tester) async {
+  testWidgets('build-111: screen off — still probed every minute, the screen on brings an early probe', (tester) async {
     await connect(tester, selected: _prague, screenOn: false);
-    // the probe after connecting is an event of its own
+    // the probe after connecting
     await tester.pump(const Duration(seconds: 5));
     expect(api.count(happMainSelectorTag), 1);
     expect(runtime.machine.level, HappLiveness.ok);
-    expect(runtime.probeScheduled, isFalse);
-    await tester.pump(const Duration(minutes: 10));
-    expect(api.count(happMainSelectorTag), 1);
-    // the screen on: a probe within the minute (the test's clock does not move DateTime.now, so
-    // the last probe looks fresh), then every minute
+    expect(runtime.probeScheduled, isTrue, reason: 'before build-111: nothing, and the core log is unread in the background');
+    await tester.pump(const Duration(seconds: 60));
+    expect(api.count(happMainSelectorTag), 2);
+    // the screen on: every 60 s (legacy pace in this test)
     screen.add(true);
     await tester.pump();
     await tester.pump(const Duration(seconds: 60));
-    expect(api.count(happMainSelectorTag), 2);
-    expect(runtime.probeScheduled, isTrue);
+    expect(api.count(happMainSelectorTag), 3);
     screen.add(false);
     await tester.pump();
-    expect(runtime.probeScheduled, isFalse);
+    expect(runtime.probeScheduled, isTrue, reason: 'the screen off slows it down, never stops it');
+    await disconnect(tester);
+  });
+
+  testWidgets('build-111 root cause: a server that dies while the screen is off is replaced, no event needed', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, screenOn: false);
+    await tester.pump(const Duration(seconds: 5));
+    expect(runtime.machine.level, HappLiveness.ok);
+    // Прага dies; nothing tells the app (no screen event, no core log, no network change)
+    api.hold[happMainSelectorTag] = Completer<int?>()..complete(null);
+    // a minute later the timer probes; two more misses 10 s apart (legacy pace), the internet works
+    await tester.pump(const Duration(seconds: 60));
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pump(const Duration(seconds: 10));
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(repository.selects, isNotEmpty, reason: 'switched off the dead server');
+    expect(repository.selects.last, isNot(_prague));
+    expect(runtime.machine.current, repository.selects.last);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-111: the core\'s API not answering — probed through the local port, retried with the screen off', (tester) async {
+    await connect(tester, selected: _prague, screenOn: false);
+    api.unavailable = true;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump();
+    expect(runtime.machine.lastProbeAt, isNull, reason: 'no fallback here: nothing learnt');
+    expect(runtime.probeScheduled, isTrue, reason: 'before build-111: never tried again with the screen off');
+    api.unavailable = false;
+    await tester.pump(const Duration(seconds: 60));
+    await tester.pump();
+    expect(runtime.machine.level, HappLiveness.ok);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-111: a check that never ends is dropped by the guard, and the probes go on', (tester) async {
+    await connect(tester, selected: _prague);
+    // the direct check hangs forever (as a lookup that never returned could)
+    api.hold[happCoreDirectTag] = Completer<int?>();
+    api.hold[happMainSelectorTag] = Completer<int?>()..complete(null);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pump(const Duration(seconds: 10));
+    expect(runtime.busy, isTrue);
+    expect(runtime.machine.level, HappLiveness.bad);
+    // Прага is back; the hung check would block every probe forever without the guard
+    api.hold.remove(happMainSelectorTag);
+    final probes = api.count(happMainSelectorTag);
+    await tester.pump(const Duration(minutes: 2));
+    await tester.pump(const Duration(seconds: 10));
+    expect(runtime.busy, isFalse, reason: 'dropped after busyMax');
+    expect(api.count(happMainSelectorTag), greaterThan(probes));
+    expect(runtime.machine.level, HappLiveness.ok);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-111: the app back in the foreground probes at once', (tester) async {
+    await connect(tester, selected: _prague);
+    await tester.pump(const Duration(seconds: 5));
+    final probes = api.count(happMainSelectorTag);
+    // the last probe looks old (the test clock does not move DateTime.now)
+    runtime.machine.lastProbeAt = DateTime.now().subtract(const Duration(minutes: 5));
+    runtime.onResume();
+    await tester.pump(const Duration(seconds: 1));
+    expect(api.count(happMainSelectorTag), probes + 1);
     await disconnect(tester);
   });
 

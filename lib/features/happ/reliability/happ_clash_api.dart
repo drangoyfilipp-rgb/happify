@@ -22,8 +22,14 @@ class HappClashApi {
   /// One HTTP probe of [url] through [tag] (a server, a group, or [happCoreDirectTag]). The delay in ms when
   /// it answered; null when it did not (timeout, refused, error). Throws [HappClashUnavailable]
   /// when the API itself cannot be asked (the core is not running, or the key is wrong): that says
-  /// nothing about the server.
-  Future<int?> delay(String tag, {required String url, Duration timeout = const Duration(seconds: 5)}) async {
+  /// nothing about the server. [cancel] drops the request at once (then it throws
+  /// [HappClashUnavailable]: nothing was learnt).
+  Future<int?> delay(
+    String tag, {
+    required String url,
+    Duration timeout = const Duration(seconds: 5),
+    Future<void>? cancel,
+  }) async {
     final uri = Uri(
       scheme: 'http',
       host: '127.0.0.1',
@@ -32,6 +38,13 @@ class HappClashApi {
       queryParameters: {'url': url, 'timeout': '${timeout.inMilliseconds}'},
     );
     final client = _client();
+    var cancelled = false;
+    unawaited(
+      cancel?.then((_) {
+        cancelled = true;
+        client.close(force: true);
+      }),
+    );
     try {
       final request = await client.getUrl(uri);
       if (secret.isNotEmpty) request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $secret');
@@ -51,15 +64,17 @@ class HappClashApi {
       }
     } on HappClashUnavailable {
       rethrow;
-    } on SocketException catch (e) {
-      throw HappClashUnavailable(e.message);
-    } on HttpException catch (e) {
-      throw HappClashUnavailable(e.message);
-    } on TimeoutException {
-      // the API took the request and never answered in time: the probe hangs on the server
-      return null;
-    } on FormatException {
-      return null;
+    } catch (e) {
+      // called off: nothing learnt, whatever the closed client threw
+      if (cancelled) throw const HappClashUnavailable('cancelled');
+      switch (e) {
+        case SocketException(:final message) || HttpException(:final message):
+          throw HappClashUnavailable(message);
+        // the API took the request and never answered in time: the probe hangs on the server
+        case TimeoutException() || FormatException():
+          return null;
+      }
+      rethrow;
     } finally {
       client.close(force: true);
     }
