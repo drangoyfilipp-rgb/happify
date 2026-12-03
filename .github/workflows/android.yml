@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          # the build-* tags and the commits since the last one: the release notes («Что нового»)
+          fetch-depth: 0
 
       - name: Free disk
         run: |
@@ -73,9 +76,15 @@ jobs:
             --build-number ${{ steps.build.outputs.number }}
           ls -la build/app/outputs/flutter-apk/
 
+      # «Что нового» in Russian from the commits since the previous build-* tag (their «Что нового:»
+      # blocks); the app shows it before the download and once after the update
+      - name: Release notes
+        run: python3 .github/scripts/happify_release_notes.py release_notes.md && cat release_notes.md
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release_notes.md
           tag_name: build-${{ steps.build.outputs.number }}
           name: Happify build ${{ steps.build.outputs.number }}
           # the app reads releases/latest, which skips pre-releases and drafts

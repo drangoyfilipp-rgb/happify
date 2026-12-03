@@ -98,7 +98,7 @@
   "intro": {
     "banner": "暢享無限制網路的所需一切",
     "termsAndPolicyCaution(rich)": "繼續即表示您同意 ${tap(@:pages.about.termsAndConditions)}",
-    "info(rich)": "由 Hiddify 以 ❤️ 製作。${tap_source(開源)} 和 ${tap_license(授權)}"
+    "info(rich)": "${tap_source(Source code)} · ${tap_license(License GPL-3.0)}"
   },
   "pages": {
     "home": {

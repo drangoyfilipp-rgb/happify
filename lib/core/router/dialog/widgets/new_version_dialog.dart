@@ -7,6 +7,8 @@ import 'package:hiddify/core/model/failures.dart';
 import 'package:hiddify/features/app_update/model/remote_version_entity.dart';
 import 'package:hiddify/features/app_update/notifier/app_update_notifier.dart';
 import 'package:hiddify/features/app_update/notifier/app_updater.dart';
+import 'package:hiddify/features/happ/happ_self_update.dart';
+import 'package:hiddify/features/happ/happ_whats_new.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/utils/utils.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -59,6 +61,16 @@ class NewVersionDialog extends HookConsumerWidget with PresLogger {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(hr(context, 'Сейчас: сборка $currentVersion', 'Installed: build $currentVersion'), style: small),
+            // «Что нового» of this build, from its release (written by CI)
+            if (happCleanNotes(happReleaseNotes[newVersion.releaseTag] ?? '') case final notes when notes.isNotEmpty) ...[
+              const Gap(12),
+              Text(hr(context, 'Что нового', 'What\'s new'), style: theme.textTheme.titleSmall),
+              const Gap(4),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 220),
+                child: SingleChildScrollView(child: Text(notes, style: theme.textTheme.bodyMedium)),
+              ),
+            ],
             ...switch (updater) {
               AppUpdaterDownloading(:final progress) => [
                 const Gap(16),

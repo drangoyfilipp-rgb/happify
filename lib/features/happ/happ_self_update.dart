@@ -7,6 +7,10 @@ import 'package:hiddify/features/app_update/model/remote_version_entity.dart';
 const happReleasesLatestApiUrl = 'https://api.github.com/repos/drangoyfilipp-rgb/happify/releases/latest';
 const happReleasesPageUrl = 'https://github.com/drangoyfilipp-rgb/happify/releases/latest';
 
+/// The notes («Что нового») of each release the update check read, by tag (build-N): the
+/// new-version dialog shows them before the download.
+final happReleaseNotes = <String, String>{};
+
 /// The automatic check runs at most this often.
 const happUpdateCheckEvery = Duration(hours: 6);
 
@@ -39,6 +43,8 @@ RemoteVersionEntity? happParseRelease(Map<String, dynamic> json) {
   final tag = (json['tag_name'] as String? ?? '').trim();
   final build = happBuildFromTag(tag);
   if (build == null) return null;
+  final body = json['body'];
+  if (body is String && body.trim().isNotEmpty) happReleaseNotes[tag] = body;
   return RemoteVersionEntity(
     version: '$build',
     buildNumber: '$build',

@@ -10,6 +10,7 @@ import 'package:hiddify/core/model/failures.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/core/widget/adaptive_icon.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/app_update/notifier/app_update_notifier.dart';
 import 'package:hiddify/features/app_update/notifier/app_update_state.dart';
 import 'package:hiddify/gen/assets.gen.dart';
@@ -115,8 +116,17 @@ class AboutPage extends HookConsumerWidget {
                   await UriUtils.tryLaunch(Uri.parse(Constants.githubUrl));
                 },
               ),
+              // GPL-3.0: the credit to Hiddify and the license stay here (not in the update flow)
               ListTile(
-                title: const Text('Happify is based on Hiddify (GPL v3)'),
+                title: Text(hr(context, 'Основано на Hiddify, GPL-3.0', 'Based on Hiddify, GPL-3.0')),
+                subtitle: const Text('github.com/hiddify/hiddify-app'),
+                trailing: const Icon(FluentIcons.open_24_regular),
+                onTap: () async {
+                  await UriUtils.tryLaunch(Uri.parse(Constants.hiddifyUrl));
+                },
+              ),
+              ListTile(
+                title: Text(hr(context, 'Лицензия GPL-3.0', 'License GPL-3.0')),
                 trailing: const Icon(FluentIcons.open_24_regular),
                 onTap: () async {
                   await UriUtils.tryLaunch(Uri.parse(Constants.licenseUrl));

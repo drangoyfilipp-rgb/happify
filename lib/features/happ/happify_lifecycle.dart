@@ -10,6 +10,7 @@ import 'package:hiddify/features/app_update/notifier/app_update_notifier.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/happ/happ_whats_new.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/reliability/happ_bypass.dart';
@@ -99,6 +100,8 @@ class HappifyLifecycle extends HookConsumerWidget {
       // asked for while the app was starting
       unawaited(
         Future<void>.delayed(const Duration(milliseconds: 800), () async {
+          // «Что нового в build-N» once after an update (silent offline)
+          unawaited(Future<void>.delayed(const Duration(seconds: 2), happShowWhatsNewIfUpdated));
           final pending = await HappPlatform.takePendingAction();
           if (pending == 'bypass') await happShowBypassPicker();
           if (pending == happGeminiShortcutAction) {

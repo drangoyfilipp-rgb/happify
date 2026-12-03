@@ -104,7 +104,7 @@
   "intro": {
     "banner": "كل ما تحتاجه لإنترنت بلا قيود",
     "termsAndPolicyCaution(rich)": "بالاستمرار، أنت توافق على ${tap(@:pages.about.termsAndConditions)}",
-    "info(rich)": "صُنع بـ ❤️ بواسطة Hiddify. ${tap_source(مفتوح المصدر)} و${tap_license(الرخصة)}"
+    "info(rich)": "${tap_source(Source code)} · ${tap_license(License GPL-3.0)}"
   },
   "pages": {
     "home": {
