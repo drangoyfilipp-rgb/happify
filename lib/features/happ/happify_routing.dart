@@ -176,6 +176,27 @@ Rule? _rule(String name, Outbound outbound, List<String> sites, List<String> ips
   );
 }
 
+/// Gemini and Google AI: the web app, the Android app's backends and the API. A routing profile's
+/// direct lists (a country's sites and IPs, «whitelist») could send some of them past the tunnel,
+/// where Google sees the real country and answers «not available in your country», while the
+/// same server works for everything else. They always go through the VPN, before any direct rule.
+const happGeminiProxyDomains = [
+  'gemini.google.com',
+  'bard.google.com',
+  'aistudio.google.com',
+  'makersuite.google.com',
+  'generativelanguage.googleapis.com',
+  'alkalimakersuite-pa.clients6.google.com',
+  'proactivebackend-pa.googleapis.com',
+  'robinfrontend-pa.googleapis.com',
+  'assistant-s3-pa.googleapis.com',
+  'geller-pa.googleapis.com',
+  'notebooklm.google.com',
+  'deepmind.google',
+  'deepmind.com',
+  'labs.google',
+];
+
 /// The rules of a Happ profile, in its RouteOrder. Domain and IP lists are separate rules, so a rule set
 /// never has to match together with a domain list.
 List<Rule> happRoutingRules(Map<String, dynamic> profile) {
@@ -190,6 +211,17 @@ List<Rule> happRoutingRules(Map<String, dynamic> profile) {
     };
     if (outbound == null) continue;
     final sites = _rule('$kind-sites', outbound, _list(profile['${key}Sites']), []);
+    if (outbound == Outbound.direct && !rules.any((r) => r.name == 'happify:gemini-proxy')) {
+      // ahead of the direct lists (see happGeminiProxyDomains); after the block lists
+      rules.add(
+        Rule(
+          name: 'happify:gemini-proxy',
+          enabled: true,
+          outbound: Outbound.proxy,
+          domainSuffixes: happGeminiProxyDomains,
+        ),
+      );
+    }
     final ips = _rule('$kind-ip', outbound, [], _list(profile['${key}Ip']));
     if (sites != null) rules.add(sites);
     if (ips != null) rules.add(ips);

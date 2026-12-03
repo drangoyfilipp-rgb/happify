@@ -65,6 +65,24 @@ List<String> happSortServers(List<HappSortItem> items, ProxiesSort sort, Set<Str
   return [for (final s in sorted) s.tag];
 }
 
+/// «Лучшие для Gemini»: pinned ones first; then Gemini working ([gemini] 0 works, 1 reachable
+/// through the server but its region unchecked, 2 untested, 3 failed), then by ping, then the
+/// subscription's order.
+List<String> happSortServersGemini(List<HappSortItem> items, Map<String, int> gemini, Set<String> pinned) {
+  int rank(String tag) => gemini[tag] ?? 2;
+  final sorted = [...items]
+    ..sort((a, b) {
+      final pa = pinned.contains(a.tag);
+      final pb = pinned.contains(b.tag);
+      if (pa != pb) return pa ? -1 : 1;
+      final g = rank(a.tag).compareTo(rank(b.tag));
+      if (g != 0) return g;
+      final p = _comparePing(a.ping, b.ping);
+      return p != 0 ? p : a.index.compareTo(b.index);
+    });
+  return [for (final s in sorted) s.tag];
+}
+
 int _comparePing(int? a, int? b) {
   final okA = a != null && a >= 0;
   final okB = b != null && b >= 0;

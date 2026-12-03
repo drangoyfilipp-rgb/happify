@@ -3,7 +3,10 @@ import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/happ/happify_gemini.dart';
+import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happify_swipe_row.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/proxy/keep_top/keep_top.dart';
@@ -37,17 +40,56 @@ class HappifyHomeServers extends HookConsumerWidget {
     final running = ref.watch(serviceRunningProvider);
     final live = running ? ref.watch(proxiesOverviewNotifierProvider).valueOrNull : null;
 
+    final prefs = ref.watch(sharedPreferencesProvider).valueOrNull;
+    ref.watch(happHiddenRevision);
+    final hidden = happHiddenServers(prefs, profileId);
+    final profile = ref.watch(activeProfileProvider).valueOrNull;
+
+    /// «Скрыть» by a swipe, with «Отменить» for 4 s (as on the subscription card).
+    Future<void> hide(String tag) async {
+      await happSetHiddenServers(prefs, profileId, {...happHiddenServers(prefs, profileId), tag});
+      ref.read(happHiddenRevision.notifier).state++;
+      if (!context.mounted) return;
+      ScaffoldMessenger.maybeOf(context)
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 4),
+            content: Text(hr(context, 'Сервер скрыт', 'Server hidden')),
+            action: SnackBarAction(
+              label: hr(context, 'Отменить', 'Undo'),
+              onPressed: () async {
+                await happSetHiddenServers(prefs, profileId, happHiddenServers(prefs, profileId)..remove(tag));
+                ref.read(happHiddenRevision.notifier).state++;
+              },
+            ),
+          ),
+        );
+    }
+
+    Future<void> test(String tag) async {
+      if (profile != null) await happGeminiTest(context, profile, only: tag);
+    }
+
     if (live != null && live.items.isNotEmpty) {
       // groups only when listed at all: lowest and balance, with "Show lowest and balance" on
-      final items = live.items.where((e) => e.isVisible && (!e.isGroup || e.tag == 'lowest' || e.tag == 'balance')).toList();
+      final items = live.items
+          .where((e) => e.isVisible && (!e.isGroup || e.tag == 'lowest' || e.tag == 'balance'))
+          .where((e) => e.isGroup || !hidden.contains(e.tag) || e.tag == live.selected)
+          .toList();
       return Column(
         children: [
           for (final proxy in items)
-            ProxyTile(
-              proxy,
+            HappSwipeRow(
               key: ValueKey(proxy.tag),
-              selected: live.selected == proxy.tag,
-              onTap: () => ref.read(proxiesOverviewNotifierProvider.notifier).changeProxy(live.tag, proxy.tag),
+              id: '$profileId|${proxy.tag}',
+              onHide: proxy.isGroup || proxy.tag == live.selected ? null : () => hide(proxy.tag),
+              onTest: proxy.isGroup ? null : () => test(proxy.tag),
+              child: ProxyTile(
+                proxy,
+                selected: live.selected == proxy.tag,
+                onTap: () => ref.read(proxiesOverviewNotifierProvider.notifier).changeProxy(live.tag, proxy.tag),
+              ),
             ),
         ],
       );
@@ -55,17 +97,24 @@ class HappifyHomeServers extends HookConsumerWidget {
 
     final offline = ref.watch(happifyOfflineServersProvider(profileId)).valueOrNull ?? const [];
     if (offline.isEmpty) return const SizedBox.shrink();
-    final prefs = ref.watch(sharedPreferencesProvider).valueOrNull;
-    final key = 'happify_last_server_$profileId';
-    final saved = picked.value ?? prefs?.getString(key);
+    final key = happLastServerKey(profileId);
+    // while running (the core's list still loading) nothing from the prefs shows as active
+    final saved = picked.value ?? happHighlightedServer(running: running, coreSelected: null, saved: prefs?.getString(key));
     final pins = pinnedSet(ref.watch(HappifyPrefs.pinnedServers));
-    final sorted = [...offline]..sort((a, b) => (pins.contains(a.tag) ? 0 : 1).compareTo(pins.contains(b.tag) ? 0 : 1));
+    final sorted = [
+      for (final s in offline)
+        if (!hidden.contains(s.tag) || s.tag == saved) s,
+    ]..sort((a, b) => (pins.contains(a.tag) ? 0 : 1).compareTo(pins.contains(b.tag) ? 0 : 1));
     final theme = Theme.of(context);
     return Column(
       children: [
         for (final s in sorted)
-          ListTile(
+          HappSwipeRow(
             key: ValueKey(s.tag),
+            id: '$profileId|${s.tag}',
+            onHide: s.tag == saved ? null : () => hide(s.tag),
+            onTest: () => test(s.tag),
+            child: ListTile(
             selected: s.tag == saved,
             selectedTileColor: theme.colorScheme.primaryContainer,
             title: Text((pins.contains(s.tag) ? '📌 ' : '') + s.tag, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -81,6 +130,7 @@ class HappifyHomeServers extends HookConsumerWidget {
                     await ref.read(Preferences.startedByUser.notifier).update(true);
                     await ref.read(connectionNotifierProvider.notifier).mayConnect();
                   },
+          ),
           ),
       ],
     );

@@ -20,7 +20,10 @@ import 'package:hiddify/features/happ/happ_sub_update.dart';
 import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_profile_editor.dart';
+import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
+import 'package:hiddify/features/happ/happify_swipe_row.dart';
+import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
 import 'package:hiddify/features/happ/happify_server_titles.dart';
 import 'package:hiddify/features/happ/happ_ping_plan.dart';
@@ -915,6 +918,7 @@ class HappProfileCard extends HookConsumerWidget {
       }
     });
     final pinging = ref.watch(happPingPending.select((p) => p.containsKey(profile.id)));
+    final geminiTesting = ref.watch(happGeminiPending.select((p) => p.containsKey(profile.id)));
     // «Найти самый быстрый» running on this subscription: «2/5» in the card's subtitle
     final speedProgress = ref.watch(happSpeedProgress.select((p) => p[profile.id]));
     final subInfo = remote?.subInfo;
@@ -1018,6 +1022,11 @@ class HappProfileCard extends HookConsumerWidget {
                         tooltip: hr(context, 'Пинг серверов', 'Ping servers'),
                         onTap: pinging ? null : () => _pingAll(context, ref),
                         child: HappPingIcon(active: pinging, color: c.icon),
+                      ),
+                      _HeaderIcon(
+                        tooltip: hr(context, 'Лучшие для Gemini', 'Best for Gemini'),
+                        onTap: geminiTesting ? null : () => _geminiAll(context),
+                        child: HappGeminiIcon(active: geminiTesting, color: c.icon),
                       ),
                       ProfileActionsMenu(
                         profile,
@@ -1144,6 +1153,13 @@ class HappProfileCard extends HookConsumerWidget {
   Future<void> _pingAll(BuildContext context, WidgetRef ref) async {
     onExpand();
     await happPingProfile(context, profile);
+  }
+
+  /// «Лучшие для Gemini»: every server checked through itself for Gemini and its ping; the rows
+  /// are sorted by it once, at the end.
+  Future<void> _geminiAll(BuildContext context) async {
+    onExpand();
+    await happGeminiTest(context, profile);
   }
 
   static Future<void> _openLink(WidgetRef ref, String url) async {
@@ -1325,7 +1341,15 @@ class HappServerList extends HookConsumerWidget {
     // last tap wins: only the newest tap's switch clears the spinner and shows its message
     final taps = useRef(HappLatestWins());
     final isMounted = useIsMounted();
-    final lastKey = 'happify_last_server_${profile.id}';
+    final lastKey = happLastServerKey(profile.id);
+    // «Скрыть» by a swipe: this subscription's hidden servers
+    ref.watch(happHiddenRevision);
+    final hidden = happHiddenServers(prefs, profile.id);
+    // «Лучшие для Gemini»: the results of the last 15 minutes, and whether the rows go by them
+    final geminiCache = ref.watch(happGeminiCache);
+    final geminiTesting = ref.watch(happGeminiPending.select((p) => p[profile.id])) ?? const <String>{};
+    final geminiSorted = ref.watch(happGeminiSorted.select((s) => s.contains(profile.id)));
+    HappGeminiResult? gem(String tag) => happGeminiOf(geminiCache, profile.id, tag, now);
 
     final liveItems = live == null
         ? const <OutboundInfo>[]
@@ -1466,12 +1490,80 @@ class HappServerList extends HookConsumerWidget {
       }
     }
 
+    /// «Скрыть» (the trash of a swipe): the server leaves this subscription's list, kept hidden
+    /// through its updates; «Отменить» brings it back for 4 s.
+    Future<void> hideServer(String tag) async {
+      final before = happHiddenServers(prefs, profile.id);
+      await happSetHiddenServers(prefs, profile.id, {...before, tag});
+      app.read(happHiddenRevision.notifier).state++;
+      if (!context.mounted) return;
+      final name = display(tag);
+      ScaffoldMessenger.maybeOf(context)
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 4),
+            content: Text(hr(context, 'Скрыт: $name', 'Hidden: $name')),
+            action: SnackBarAction(
+              label: hr(context, 'Отменить', 'Undo'),
+              onPressed: () async {
+                final now = happHiddenServers(prefs, profile.id)..remove(tag);
+                await happSetHiddenServers(prefs, profile.id, now);
+                app.read(happHiddenRevision.notifier).state++;
+              },
+            ),
+          ),
+        );
+    }
+
+    /// The speedometer of a swipe: ping and Gemini of this one server, shown in its row.
+    Future<void> testOne(String tag) => happGeminiTest(context, profile, only: tag);
+
+    /// Under the rows while some are hidden: a tap shows them all again.
+    Widget hiddenFooter(int count) => Material(
+      color: c.row,
+      child: InkWell(
+        onTap: () async {
+          await happSetHiddenServers(prefs, profile.id, const {});
+          app.read(happHiddenRevision.notifier).state++;
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              Icon(Icons.visibility_outlined, size: 18, color: c.subtitle),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  hr(context, 'Скрыто серверов: $count — показать', 'Hidden servers: $count — show'),
+                  style: TextStyle(fontSize: 13, color: c.subtitle),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
     /// The rows in the order the rule gives, pinned ones first; a switch never moves a row.
     List<String> ordered(List<HappSortItem> items) {
-      final fresh = happSortServers(items, sortRule, pins);
-      final key = '${sortRule.name}|${(pins.toList()..sort()).join(',')}';
+      final byGemini = {
+        for (final i in items)
+          if (gem(i.tag) case final r?)
+            i.tag: switch (r.verdict) {
+              HappGeminiVerdict.ok => 0,
+              HappGeminiVerdict.reachable => 1,
+              HappGeminiVerdict.fail => 3,
+            },
+      };
+      // «Лучшие для Gemini» sorted this card, while its results are fresh
+      final useGemini = geminiSorted && byGemini.isNotEmpty;
+      final fresh = useGemini ? happSortServersGemini(items, byGemini, pins) : happSortServers(items, sortRule, pins);
+      final key = '${useGemini ? 'gemini' : sortRule.name}|${(pins.toList()..sort()).join(',')}';
       final last = lastOrder.value;
-      if (sortRule == ProxiesSort.delay && pending != null && last != null && last.key == key) {
+      // the rows keep their places while a test runs, and move once, when it is done
+      final testing = (sortRule == ProxiesSort.delay && pending != null) || geminiTesting.isNotEmpty;
+      if (testing && last != null && last.key == key) {
         final present = fresh.toSet();
         final kept = [
           for (final t in last.tags)
@@ -1499,12 +1591,13 @@ class HappServerList extends HookConsumerWidget {
       final servers = [
         for (final tag in ordered([
           for (final (i, p) in liveItems.indexed)
-            if (!p.isGroup)
+            // a hidden server is left out, never the one in use
+            if (!p.isGroup && (!hidden.contains(p.tag) || p.tag == live.selected))
               (
                 tag: p.tag,
                 name: display(p.tag),
                 index: order[p.tag] ?? (1 << 19) + i,
-                ping: happCoreDelay(p) ?? cached[p.tag],
+                ping: gem(p.tag)?.ping ?? happCoreDelay(p) ?? cached[p.tag],
                 country:
                     happCountryFromName(p.tagDisplay.isEmpty ? p.tag : p.tagDisplay) ??
                     (p.ipinfo.countryCode.isEmpty ? null : p.ipinfo.countryCode),
@@ -1513,8 +1606,14 @@ class HappServerList extends HookConsumerWidget {
           byTag[tag]!,
       ];
       final selected = switching.value ?? live.selected;
-      Widget row(OutboundInfo proxy) => HappServerRow(
+      Widget row(OutboundInfo proxy) => HappSwipeRow(
         key: ValueKey(proxy.tag),
+        id: '${profile.id}|${proxy.tag}',
+        onHide: proxy.isGroup || proxy.tag == live.selected || proxy.tag == selected
+            ? null
+            : () => hideServer(proxy.tag),
+        onTest: proxy.isGroup ? null : () => testOne(proxy.tag),
+        child: HappServerRow(
         name: proxy.tagDisplay.isEmpty ? proxy.tag : proxy.tagDisplay,
         title: titles[proxy.tag],
         countryCode: proxy.isGroup ? null : proxy.ipinfo.countryCode,
@@ -1529,21 +1628,28 @@ class HappServerList extends HookConsumerWidget {
                 ru: Localizations.maybeLocaleOf(context)?.languageCode == 'ru',
               )
             : details[proxy.tag]?.subtitle ?? '${proxy.typeWithoutStatus.toUpperCase()} | JSON',
-        ping: happCoreDelay(proxy),
+        ping: (proxy.isGroup ? null : gem(proxy.tag)?.ping) ?? happCoreDelay(proxy),
+        gemini: proxy.isGroup ? null : gem(proxy.tag)?.verdict,
         speed: proxy.isGroup ? null : happFreshSpeed(speeds, proxy.tag, now),
-        measuring: (pending?.containsKey(proxy.tag) ?? false) || speedTesting.contains(proxy.tag),
+        measuring:
+            (pending?.containsKey(proxy.tag) ?? false) ||
+            speedTesting.contains(proxy.tag) ||
+            geminiTesting.contains(proxy.tag),
         switching: switching.value == proxy.tag,
         pinned: pins.contains(proxy.tag),
         selected: selected == proxy.tag,
         onTap: () => switchLive(live.tag, proxy.tag),
         onLongPress: () => _longPress(context, ref, proxy.tag, proxy: proxy),
         colors: c,
+        ),
       );
+      final hiddenHere = hidden.where((t) => byTag.containsKey(t) && t != live.selected).length;
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           for (final proxy in groups) row(proxy),
           for (final proxy in servers) row(proxy),
+          if (hiddenHere > 0) hiddenFooter(hiddenHere),
         ],
       );
     }
@@ -1557,32 +1663,45 @@ class HappServerList extends HookConsumerWidget {
         ),
       );
     }
-    final saved = switching.value ?? picked.value ?? prefs?.getString(lastKey);
+    // the saved last server only while this subscription is not running: while it runs (its list
+    // still loading) the core's choice is the truth, and a stale pref must not show as active
+    final saved =
+        switching.value ??
+        picked.value ??
+        happHighlightedServer(running: running && isActive, coreSelected: null, saved: prefs?.getString(lastKey));
     final sorted = [
       for (final tag in ordered([
         for (final (i, s) in offline.indexed)
-          (tag: s.tag, name: display(s.tag), index: i, ping: cached[s.tag], country: happCountryFromName(s.tag)),
+          if (!hidden.contains(s.tag) || s.tag == saved)
+            (tag: s.tag, name: display(s.tag), index: i, ping: gem(s.tag)?.ping ?? cached[s.tag], country: happCountryFromName(s.tag)),
       ]))
         details[tag]!,
     ];
+    final hiddenOffline = hidden.where((t) => details.containsKey(t) && t != saved).length;
     // the core makes lowest and balance itself; listed here too when the user asked for them
-    Widget offlineRow(({String tag, String subtitle, IconData? icon}) s) => HappServerRow(
+    Widget offlineRow(({String tag, String subtitle, IconData? icon}) s) => HappSwipeRow(
       key: ValueKey(s.tag),
+      id: '${profile.id}|${s.tag}',
+      onHide: s.icon != null || s.tag == saved ? null : () => hideServer(s.tag),
+      onTest: s.icon != null ? null : () => testOne(s.tag),
+      child: HappServerRow(
       name: s.tag,
       title: titles[s.tag],
       countryCode: null,
       groupIcon: s.icon,
       subtitle: s.subtitle,
-      // the last delay the core measured; nothing when it never did
-      ping: cached[s.tag],
+      // the last delay the core measured (or the Gemini check); nothing when it never did
+      ping: gem(s.tag)?.ping ?? cached[s.tag],
+      gemini: s.icon != null ? null : gem(s.tag)?.verdict,
       speed: happFreshSpeed(speeds, s.tag, now),
-      measuring: pending?.containsKey(s.tag) ?? false,
+      measuring: (pending?.containsKey(s.tag) ?? false) || geminiTesting.contains(s.tag),
       switching: switching.value == s.tag,
       pinned: pins.contains(s.tag),
       selected: (isActive || switching.value != null) && s.tag == saved,
       onTap: () => pickOffline(s.tag),
       onLongPress: () => _longPress(context, ref, s.tag),
       colors: c,
+      ),
     );
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1592,6 +1711,7 @@ class HappServerList extends HookConsumerWidget {
           offlineRow((tag: balanceGroupTag, subtitle: _groupSubtitle(context, balanceGroupTag), icon: _groupIcon(balanceGroupTag))),
         ],
         for (final s in sorted) offlineRow((tag: s.tag, subtitle: s.subtitle, icon: null)),
+        if (hiddenOffline > 0) hiddenFooter(hiddenOffline),
       ],
     );
   }
@@ -1672,7 +1792,11 @@ class HappServerRow extends StatelessWidget {
     this.groupIcon,
     this.title,
     this.speed,
+    this.gemini,
   });
+
+  /// «Лучшие для Gemini»: the last check of this server (15 min); null when none.
+  final HappGeminiVerdict? gemini;
 
   final String name;
 
@@ -1781,6 +1905,11 @@ class HappServerRow extends StatelessWidget {
                             null => const SizedBox.shrink(key: ValueKey('none')),
                           },
                   ),
+                  if (gemini case final g? when !measuring && !switching)
+                    Padding(
+                      padding: const EdgeInsetsDirectional.only(start: 6),
+                      child: HappGeminiBadge(g),
+                    ),
                   if (speed case final bps? when !measuring && !switching)
                     Padding(
                       padding: const EdgeInsetsDirectional.only(start: 6),
@@ -1891,3 +2020,60 @@ String? happLivenessLine(BuildContext context, HappLivenessState state) => switc
   ),
   _ => null,
 };
+
+/// The header's «Лучшие для Gemini»: a sparkle that pulses while the check runs.
+class HappGeminiIcon extends HookWidget {
+  const HappGeminiIcon({super.key, required this.active, required this.color, this.size = 21});
+  final bool active;
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = useAnimationController(duration: const Duration(milliseconds: 700));
+    useEffect(() {
+      if (active) {
+        controller.repeat(reverse: true);
+      } else {
+        controller.animateTo(0, duration: const Duration(milliseconds: 150));
+      }
+      return null;
+    }, [active]);
+    return AnimatedBuilder(
+      animation: controller,
+      child: Icon(Icons.auto_awesome_rounded, color: color, size: size),
+      builder: (context, child) => Opacity(
+        opacity: 1 - .5 * Curves.easeInOut.transform(controller.value),
+        child: child,
+      ),
+    );
+  }
+}
+
+/// A row's small Gemini mark: coloured when Gemini works through the server, amber when its hosts
+/// answer but the region was not checked, grey when it does not work.
+class HappGeminiBadge extends StatelessWidget {
+  const HappGeminiBadge(this.verdict, {super.key});
+  final HappGeminiVerdict verdict;
+
+  @override
+  Widget build(BuildContext context) {
+    final (color, ru, en) = switch (verdict) {
+      HappGeminiVerdict.ok => (const Color(0xFF4F8BF9), 'Gemini работает', 'Gemini works'),
+      HappGeminiVerdict.reachable => (
+        const Color(0xFFE3A63A),
+        'Gemini отвечает, регион не проверен (отключитесь для полной проверки)',
+        'Gemini answers, region not checked (disconnect for the full check)',
+      ),
+      HappGeminiVerdict.fail => (const Color(0xFF9AA0A6), 'Gemini не работает', 'Gemini does not work'),
+    };
+    return Tooltip(
+      message: hr(context, ru, en),
+      child: Icon(
+        verdict == HappGeminiVerdict.fail ? Icons.auto_awesome_outlined : Icons.auto_awesome_rounded,
+        size: 15,
+        color: color,
+      ),
+    );
+  }
+}

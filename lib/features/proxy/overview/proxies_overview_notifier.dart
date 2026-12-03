@@ -143,6 +143,7 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
           final doubled = _resubscribeDelay * 2;
           _resubscribeDelay = doubled < _maxResubscribeDelay ? doubled : _maxResubscribeDelay;
         })
+        .doOnData(_checkLatePick)
         .asyncMap((proxies) async => await _sortOutbounds(proxies, sortBy, pinned))
         // Happify: the lowest and balance groups are listed only when the user asked for them
         .map((proxies) {
@@ -277,6 +278,28 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
     return proxies;
   }
 
+  /// A pick whose core call failed or timed out, still the newest one: the core may take it late.
+  ({String group, String tag, int gen, DateTime until})? _latePick;
+
+  /// The core's list shows the late pick taken: it is the user's choice all the same, or «Последний
+  /// сервер» and the failover would bring back the server they left.
+  void _checkLatePick(OutboundGroup? group) {
+    final pick = _latePick;
+    if (pick == null || group == null || group.tag != pick.group) return;
+    if (!_picks.isLatest(pick.group, pick.gen) || DateTime.now().isAfter(pick.until)) {
+      _latePick = null;
+      return;
+    }
+    if (group.selected != pick.tag) return;
+    _latePick = null;
+    // after this event: a provider may not change another while it emits
+    Future.microtask(() {
+      try {
+        happEmitUserPick(ref, pick.group, pick.tag);
+      } catch (_) {}
+    });
+  }
+
   // Future<void> changeProxy(String groupTag, String outboundTag) async {
   //   loggy.debug(
   //     "changing proxy, group: [$groupTag] - outbound: [$outboundTag]",
@@ -334,6 +357,8 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
     if (!_picks.isLatest(groupTag, gen)) return selected;
     if (!selected) {
       failToast();
+      // Happify: the core may still take it after the deadline (see _checkLatePick)
+      _latePick = (group: groupTag, tag: outboundTag, gen: gen, until: DateTime.now().add(const Duration(seconds: 20)));
       return false;
     }
     try {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Happify's own settings: the simple/expert split and the convenience features.
@@ -65,6 +66,31 @@ Future<void> happRemoveObsoletePrefs(SharedPreferences prefs) async {
     if (key.startsWith('happify_gemini_')) await prefs.remove(key);
   }
 }
+
+/// «Скрыть»: the servers hidden in [profileId] by a swipe, by name, one per line. Per subscription,
+/// and kept through its updates: a server comes back only when the user shows it again.
+String happHiddenServersKey(String profileId) => 'happify_hidden_servers_$profileId';
+
+Set<String> happHiddenServers(SharedPreferences? prefs, String profileId) =>
+    pinnedSet(prefs?.getString(happHiddenServersKey(profileId)) ?? '');
+
+/// Bumped when a hidden list changes, so the lists read it again.
+final happHiddenRevision = StateProvider<int>((ref) => 0);
+
+Future<void> happSetHiddenServers(SharedPreferences? prefs, String profileId, Set<String> tags) async {
+  if (prefs == null) return;
+  if (tags.isEmpty) {
+    await prefs.remove(happHiddenServersKey(profileId));
+  } else {
+    await prefs.setString(happHiddenServersKey(profileId), (tags.toList()..sort()).join('\n'));
+  }
+}
+
+/// [tags] without the hidden ones; the [active] server always stays (it can not be hidden).
+List<String> happVisibleServers(List<String> tags, Set<String> hidden, {String? active}) => [
+  for (final t in tags)
+    if (!hidden.contains(t) || t == active) t,
+];
 
 Set<String> pinnedSet(String raw) => raw.split('\n').where((e) => e.isNotEmpty).toSet();
 
