@@ -28,13 +28,21 @@ class _Repository implements ProxyRepository {
   final selects = <String>[];
   bool selectFails = false;
 
+  /// Build-114: the core reports a selection it took (the failover checks that it did); off where
+  /// a test plays the core's reports itself.
+  bool echo = true;
+  OutboundGroup Function(String selected)? group;
+
   @override
   Stream<Either<ProxyFailure, OutboundGroup?>> watchProxies() => updates.stream;
 
   @override
   TaskEither<ProxyFailure, Unit> selectProxy(String groupTag, String outboundTag) {
     selects.add(outboundTag);
-    return selectFails ? TaskEither.left(const ProxyFailure.unexpected()) : TaskEither.right(unit);
+    if (selectFails) return TaskEither.left(const ProxyFailure.unexpected());
+    final g = group;
+    if (echo && g != null) scheduleMicrotask(() => updates.add(right(g(outboundTag))));
+    return TaskEither.right(unit);
   }
 
   @override
@@ -67,8 +75,40 @@ class _Api extends HappClashApi {
     calls.add(tag);
     if (unavailable) return Future.error(const HappClashUnavailable('test'));
     if (dead.contains(tag)) return Future.value();
-    return hold[tag]?.future ?? Future.value(100);
+    final h = hold[tag];
+    if (h == null) return Future.value(100);
+    // build-114: the servers' probes under way at once, and the ones called off
+    final counted = tag != happCoreDirectTag && tag != happMainSelectorTag;
+    if (counted) {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+    }
+    final answer = Completer<int?>();
+    h.future.then((v) {
+      if (!answer.isCompleted) answer.complete(v);
+    }, onError: (Object e) {
+      if (!answer.isCompleted) answer.completeError(e);
+    });
+    var open = true;
+    void close() {
+      if (!open) return;
+      open = false;
+      if (counted) inFlight--;
+    }
+
+    // as the real API: a call-off closes the request's socket there and then
+    cancel?.then((_) {
+      if (answer.isCompleted) return;
+      cancelled++;
+      close();
+      answer.completeError(const HappClashUnavailable('cancelled'));
+    });
+    return answer.future.whenComplete(close);
   }
+
+  int inFlight = 0;
+  int maxInFlight = 0;
+  int cancelled = 0;
 
   int count(String tag) => calls.where((t) => t == tag).length;
 }
@@ -92,10 +132,17 @@ const _prague = 'Прага';
 const _helsinki = 'Хельсинки';
 const _stockholm = 'Стокгольм';
 
+/// Build-114: lowest and balance listed too (the user's subscriptions show them).
+var _withGroups = false;
+
 OutboundGroup _group(String selected) => OutboundGroup(
   tag: happMainSelectorTag,
   selected: selected,
   items: [
+    if (_withGroups) ...[
+      OutboundInfo(tag: 'lowest', type: 'urltest', isGroup: true, isVisible: true, urlTestDelay: 20),
+      OutboundInfo(tag: 'balance', type: 'loadbalance', isGroup: true, isVisible: true, urlTestDelay: 20),
+    ],
     for (final tag in [_prague, _helsinki, _stockholm]) OutboundInfo(tag: tag, isVisible: true, urlTestDelay: 100),
   ],
 );
@@ -114,15 +161,17 @@ void main() {
     String? saved,
     bool screenOn = true,
     bool fast = false,
+    bool groups = false,
     Future<bool?> Function()? port,
     void Function(_Api api)? setUp,
     Future<HappDirectProbe?> Function(List<String> urls, {Duration timeout})? direct,
   }) async {
+    _withGroups = groups;
     SharedPreferences.setMockInitialValues({
       'haptic_feedback': false,
       if (saved != null) happLastServerKey('p'): saved,
     });
-    repository = _Repository();
+    repository = _Repository()..group = _group;
     api = _Api();
     setUp?.call(api);
     screen = StreamController<bool>.broadcast();
@@ -177,21 +226,12 @@ void main() {
     await tester.pump();
   }
 
-  /// Moved off the user's Прага to Хельсинки by the failover earlier, Прага answering again: the
-  /// failover returns to Прага at the second probe (5 s after connecting, then 60 s later).
-  Future<void> returnToPrague(WidgetTester tester) async {
+  testWidgets('the core echoing the old server during its own switch is not a choice', (tester) async {
     await connect(tester, selected: _helsinki, saved: _prague);
-    expect(runtime.machine.preferred, _prague);
-    expect(runtime.machine.current, _helsinki);
+    repository.echo = false;
     await tester.pump(const Duration(seconds: 5));
-    expect(repository.selects, isEmpty, reason: 'one good probe of Прага is not enough');
     await tester.pump(const Duration(seconds: 60));
     expect(repository.selects, [_prague]);
-    expect(runtime.machine.current, _prague);
-  }
-
-  testWidgets('the core echoing the old server during its own switch is not a choice', (tester) async {
-    await returnToPrague(tester);
     // the core keeps reporting Хельсинки for a few seconds
     await core(tester, _helsinki);
     await tester.pump(const Duration(seconds: 2));
@@ -199,7 +239,8 @@ void main() {
     expect(runtime.machine.current, _prague);
     expect(runtime.machine.preferred, _prague);
     expect(runtime.machine.onPreferred, isTrue);
-    expect(repository.selects, [_prague], reason: 'nothing selected again');
+    // build-114: the core did not report the switch within 1.5 s: asked once more, no more
+    expect(repository.selects, [_prague, _prague], reason: 'nothing selected again');
     await core(tester, _prague);
     expect(runtime.machine.current, _prague);
     // later, once the switch was taken, another part of the app moves it: in use, not the user's
@@ -249,6 +290,9 @@ void main() {
     await connect(tester, selected: _prague);
     final direct = api.hold[happCoreDirectTag] = Completer<int?>();
     api.hold[happMainSelectorTag] = Completer<int?>()..complete(null);
+    // build-114: the candidates race beside the direct check; here they hang too, so the check runs on
+    api.hold[_helsinki] = Completer<int?>();
+    api.hold[_stockholm] = Completer<int?>();
     // three failed probes, then the internet is checked without the tunnel: that check hangs
     await tester.pump(const Duration(seconds: 5));
     await tester.pump(const Duration(seconds: 10));
@@ -331,8 +375,10 @@ void main() {
 
   testWidgets('build-111: a check that never ends is dropped by the guard, and the probes go on', (tester) async {
     await connect(tester, selected: _prague);
-    // the direct check hangs forever (as a lookup that never returned could)
+    // the direct check hangs forever (as a lookup that never returned could), the candidates too
     api.hold[happCoreDirectTag] = Completer<int?>();
+    api.hold[_helsinki] = Completer<int?>();
+    api.hold[_stockholm] = Completer<int?>();
     api.hold[happMainSelectorTag] = Completer<int?>()..complete(null);
     await tester.pump(const Duration(seconds: 5));
     await tester.pump(const Duration(seconds: 10));
@@ -359,6 +405,46 @@ void main() {
     runtime.onResume();
     await tester.pump(const Duration(seconds: 1));
     expect(api.count(happMainSelectorTag), probes + 1);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-114: dead confirmed → switched within 6 s, even with the direct check hanging', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, fast: true);
+    await tester.pump(const Duration(seconds: 5));
+    expect(runtime.machine.level, HappLiveness.ok);
+    // Прага dies; the direct-internet check never answers (a blocked lookup)
+    api.dead.add(happMainSelectorTag);
+    api.hold[happCoreDirectTag] = Completer<int?>();
+    // the next periodic probe (30 s) is the first miss
+    await tester.pump(const Duration(seconds: 30));
+    expect(runtime.machine.fails, 1);
+    var waited = Duration.zero;
+    while (repository.selects.isEmpty && waited < const Duration(seconds: 20)) {
+      await tester.pump(const Duration(milliseconds: 100));
+      waited += const Duration(milliseconds: 100);
+    }
+    expect(repository.selects, isNotEmpty, reason: 'switched');
+    expect(waited, lessThanOrEqualTo(const Duration(seconds: 6)), reason: 'from the first miss: recheck 2.5 s + the race, not the direct check');
+    expect(repository.selects.first, isNot(_prague));
+    expect(runtime.machine.current, repository.selects.first);
+    expect(runtime.busy, isFalse, reason: 'nothing left holding the failover');
+    await disconnect(tester);
+  });
+
+  testWidgets('build-114: the race takes the first candidate that answers; a hanging one does not hold it', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, fast: true);
+    await tester.pump(const Duration(seconds: 5));
+    api.dead.add(happMainSelectorTag);
+    // Хельсинки hangs (would have been re-tested for 5 s before build-114), Стокгольм answers
+    api.hold[_helsinki] = Completer<int?>();
+    await tester.pump(const Duration(seconds: 30));
+    var waited = Duration.zero;
+    while (repository.selects.isEmpty && waited < const Duration(seconds: 20)) {
+      await tester.pump(const Duration(milliseconds: 100));
+      waited += const Duration(milliseconds: 100);
+    }
+    expect(repository.selects.first, _stockholm);
+    expect(waited, lessThanOrEqualTo(const Duration(seconds: 6)));
     await disconnect(tester);
   });
 
@@ -479,6 +565,87 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     }
     expect(runtime.machine.current, isNot(_prague));
+    await disconnect(tester);
+  });
+
+  testWidgets('build-114: the direct check answering first calls the candidate race off — never two races at once', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, setUp: (a) => a.dead.add(happMainSelectorTag));
+    // the candidates never answer by themselves: only a call-off ends their probes
+    api.hold[_helsinki] = Completer<int?>();
+    api.hold[_stockholm] = Completer<int?>();
+    await tester.pump(const Duration(seconds: 5));
+    for (var i = 0; i < 30; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(api.count(_helsinki), greaterThanOrEqualTo(2), reason: 'raced in the decision and in the search');
+    expect(api.cancelled, greaterThanOrEqualTo(2), reason: 'the decision\'s race called off');
+    expect(api.maxInFlight, lessThanOrEqualTo(2), reason: 'the search never overlaps the race before it');
+    expect(api.maxInFlight, lessThanOrEqualTo(happRaceBatch));
+    await disconnect(tester);
+  });
+
+  testWidgets('build-114: the server the user picked is held 60 s — dead meanwhile, never switched; replaced after', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, groups: true);
+    container.read(happUserPickProvider.notifier).state = HappUserPick(happMainSelectorTag, _helsinki);
+    await core(tester, _helsinki);
+    api.dead.add(happMainSelectorTag);
+    for (var i = 0; i < 55; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(repository.selects, isEmpty, reason: 'held: nothing selected by itself within the hold');
+    expect(runtime.machine.current, _helsinki);
+    expect(runtime.machine.level, HappLiveness.warn);
+    // the hold runs on the wall clock, which a widget test does not move: it ends here
+    runtime.machine.userHoldUntil = DateTime.now();
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(repository.selects, isNotEmpty, reason: 'still dead after the hold: replaced');
+    expect(repository.selects, everyElement(isIn([_prague, _stockholm])), reason: 'a real server, never lowest/balance');
+    expect(api.calls, isNot(contains('balance')));
+    expect(api.calls, isNot(contains('lowest')));
+    await disconnect(tester);
+  });
+
+  testWidgets('build-114: balance selected by something else seconds after the user\'s pick — the pick is put back', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, groups: true);
+    container.read(happUserPickProvider.notifier).state = HappUserPick(happMainSelectorTag, _helsinki);
+    await core(tester, _helsinki);
+    await tester.pump(const Duration(seconds: 4));
+    await core(tester, 'balance');
+    await tester.pump(const Duration(seconds: 3));
+    expect(repository.selects, [_helsinki]);
+    expect(runtime.machine.current, _helsinki);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-114: the user picking balance themselves — it stays balance', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, groups: true);
+    // the core reports the group a moment before the pick itself arrives
+    await core(tester, 'balance');
+    container.read(happUserPickProvider.notifier).state = HappUserPick(happMainSelectorTag, 'balance');
+    await tester.pump(const Duration(seconds: 5));
+    expect(repository.selects, isEmpty);
+    expect(runtime.machine.current, 'balance');
+    expect(runtime.machine.preferred, 'balance');
+    await disconnect(tester);
+  });
+
+  testWidgets('build-114: a reload putting the subscription\'s default (balance) back mid-connection — the user\'s server again', (tester) async {
+    await connect(tester, selected: _prague, saved: _prague, groups: true);
+    await tester.pump(const Duration(seconds: 10));
+    await core(tester, 'balance');
+    await tester.pump(const Duration(seconds: 3));
+    expect(repository.selects, [_prague]);
+    expect(runtime.machine.current, _prague);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-114: connected on balance (the subscription\'s default) while the user\'s pick is a server — back to it', (tester) async {
+    await connect(tester, selected: 'balance', saved: _stockholm, groups: true);
+    await tester.pump(const Duration(seconds: 1));
+    expect(repository.selects, [_stockholm]);
+    expect(runtime.machine.current, _stockholm);
     await disconnect(tester);
   });
 }

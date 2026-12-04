@@ -44,6 +44,11 @@ abstract class HappifyPrefs {
   /// Show the "lowest" (fastest server) and "balance" (spread over all) groups in the server lists.
   static final showBalancers = PreferencesNotifier.create<bool, bool>("happify_show_balancers", true);
 
+  /// Build-114 «Сортировать по пингу»: the home rows of each subscription go by ping (the fastest up,
+  /// no answer at the bottom), moving as a ping test's results come in, like Happ. Off: the
+  /// subscription's own «Сортировка серверов».
+  static final livePingSort = PreferencesNotifier.create<bool, bool>("happify_live_ping_sort", true);
+
   /// Test every server's ping when the app opens, after the update is done.
   static final pingOnOpen = PreferencesNotifier.create<bool, bool>("happify_ping_on_open", true);
 

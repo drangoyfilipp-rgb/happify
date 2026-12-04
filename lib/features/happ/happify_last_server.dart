@@ -5,6 +5,7 @@ import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/happ/reliability/happ_user_pick.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
 import 'package:hiddify/features/proxy/data/proxy_data_providers.dart';
@@ -107,24 +108,42 @@ final happifyLastServerProvider = Provider<void>((ref) {
   final repo = ref.read(proxyRepositoryProvider);
   final gate = ref.read(happRestoreGateProvider);
   var restored = false;
+  // build-114: right after a switch of subscription the first lists can still be the old
+  // subscription's (the core restarting): they are waited out, at most this long
+  final waitUntil = DateTime.now().add(happRestoreWaitMax);
 
   final sub = repo.watchProxies().listen((event) {
     event.fold((_) {}, (group) {
       if (restored || group == null || group.items.isEmpty) return;
+      final tags = group.items.map((e) => e.tag).toList();
+      final want = pickNext ?? (remember ? prefs.getString(key) : null);
+      if (happRestoreWait(tags: tags, want: want, now: DateTime.now(), until: waitUntil)) return;
       restored = true;
       if (!gate.take(starts, profileId)) return;
       if (pickNext != null) unawaited(prefs.remove(happifyPickNextKey));
       final target = happRestoreTarget(
-        tags: group.items.map((e) => e.tag),
+        tags: tags,
         selected: group.selected,
         saved: remember ? prefs.getString(key) : null,
         pickNext: pickNext,
       );
-      if (target != null) unawaited(repo.selectProxy(group.tag, target).run());
+      if (target != null) {
+        HappCheckLog.add('restore', 'the server picked last in this subscription selected again: [$target] (the core had [${group.selected}])');
+        unawaited(repo.selectProxy(group.tag, target).run());
+      }
     });
   });
   ref.onDispose(sub.cancel);
 });
+
+/// Build-114: how long the restore waits for a list that holds the server to restore.
+const happRestoreWaitMax = Duration(seconds: 30);
+
+/// Build-114: whether a list without [want] is waited out: it is likely the subscription used
+/// before (the core still restarting) — the restore used to take it as the list, find nothing to
+/// select and stay done, leaving the new subscription on its default (lowest / balance).
+bool happRestoreWait({required List<String> tags, required String? want, required DateTime now, required DateTime until}) =>
+    want != null && want.isNotEmpty && !tags.contains(want) && now.isBefore(until);
 
 /// The pref that keeps the server last picked in [profileId].
 String happLastServerKey(String profileId) => 'happify_last_server_$profileId';

@@ -78,7 +78,15 @@ class HappFailoverTiming {
     this.verifyRecheck = const Duration(seconds: 3),
     this.verifyFailures = 2,
     this.maxHops = 3,
+    this.userHold = const Duration(seconds: 60),
+    this.userHoldRecheck = const Duration(seconds: 10),
   });
+
+  /// Build-114: a server the user just picked by hand is never switched away from by itself this
+  /// long (a slow first handshake, a moment of loss); probed every [userHoldRecheck] meanwhile, and
+  /// replaced after it only when it still does not answer.
+  final Duration userHold;
+  final Duration userHoldRecheck;
 
   final Duration periodic;
 
@@ -196,6 +204,42 @@ class HappFailoverMachine {
   /// Replacements tried in a row for the current outage.
   int hops = 0;
 
+  /// Build-114: until when the user's hand pick is held (see [HappFailoverTiming.userHold]).
+  DateTime? userHoldUntil;
+
+  /// The pick held now was put back once already after something else selected another server.
+  bool _userPickReasserted = false;
+
+  /// Whether the user's hand pick is still held at [now].
+  bool userHeld(DateTime now) => onPreferred && _pickFresh(now);
+
+  bool _pickFresh(DateTime now) {
+    final until = userHoldUntil;
+    return until != null && now.isBefore(until);
+  }
+
+  /// Build-114: something else moved the core off the server the user picked moments ago (seen a
+  /// moment later, still so): the pick is put back — once per pick, never a tug of war.
+  HappFailoverStep? reassertPick({required DateTime now}) {
+    final pref = preferred;
+    if (!autoSwitch || pref == null || onPreferred || !_pickFresh(now) || _userPickReasserted) return null;
+    _userPickReasserted = true;
+    return backToUser(pref, isGroup: preferredIsGroup);
+  }
+
+  /// Build-114: the user's own [tag] selected again (a group they did not pick was in use).
+  HappFailoverStep backToUser(String tag, {bool isGroup = false}) {
+    current = tag;
+    currentIsGroup = isGroup;
+    preferred = tag;
+    preferredIsGroup = isGroup;
+    autoSince = null;
+    fails = 0;
+    preferredOk = 0;
+    verifying = false;
+    return HappFailoverStep(level: level, switchTo: tag, returning: true, probeIn: timing.verifySwitch);
+  }
+
   bool get onPreferred => current != null && current == preferred;
 
   /// The next look when nothing is wrong: the screen's pace, never none.
@@ -205,7 +249,14 @@ class HappFailoverMachine {
   Duration _paced(Duration d) => screenOn ? d : (d > timing.periodicScreenOff ? d : timing.periodicScreenOff);
 
   /// Connected: [current] is what the core has selected, [preferred] what the user picked last.
-  HappFailoverStep start({required String current, required bool currentIsGroup, String? preferred, bool? preferredIsGroup}) {
+  /// [restoreFromGroup]: a group in use that the user did not pick goes back to their server at once.
+  HappFailoverStep start({
+    required String current,
+    required bool currentIsGroup,
+    String? preferred,
+    bool? preferredIsGroup,
+    bool restoreFromGroup = false,
+  }) {
     this.current = current;
     this.currentIsGroup = currentIsGroup;
     this.preferred = preferred ?? current;
@@ -218,11 +269,25 @@ class HappFailoverMachine {
     verifying = false;
     hops = 0;
     level = HappLiveness.idle;
+    userHoldUntil = null;
+    _userPickReasserted = false;
+    final pref = this.preferred;
+    if (restoreFromGroup && currentIsGroup && pref != null && pref != current && !this.preferredIsGroup) {
+      // build-114: the core came up on lowest/balance (its default after a restart or a profile
+      // switch) while the user's own pick is a server: the user's server, never a group they did
+      // not choose
+      this.current = pref;
+      this.currentIsGroup = false;
+      autoSince = null;
+      return HappFailoverStep(level: level, switchTo: pref, returning: true, probeIn: timing.afterConnect);
+    }
     return HappFailoverStep(level: level, probeIn: timing.afterConnect);
   }
 
   /// The user picked [tag] (a tap, here or on the servers page): it is the one to keep and return to.
-  HappFailoverStep userSelected(String tag, {required bool isGroup}) {
+  HappFailoverStep userSelected(String tag, {required bool isGroup, DateTime? now}) {
+    userHoldUntil = (now ?? DateTime.now()).add(timing.userHold);
+    _userPickReasserted = false;
     preferred = tag;
     preferredIsGroup = isGroup;
     current = tag;
@@ -305,6 +370,12 @@ class HappFailoverMachine {
       }
       return _replacementDead(now);
     }
+    if (userHeld(now)) {
+      // build-114: the user's pick of moments ago is not left by itself before the hold is over
+      level = HappLiveness.warn;
+      final left = userHoldUntil!.difference(now);
+      return HappFailoverStep(level: level, probeIn: left < timing.userHoldRecheck ? left : timing.userHoldRecheck);
+    }
     if (fails < timing.failuresToAct) {
       level = HappLiveness.warn;
       return HappFailoverStep(level: level, probeIn: timing.recheck);
@@ -327,7 +398,9 @@ class HappFailoverMachine {
       fails = 0;
       return HappFailoverStep(level: level, probeIn: _paced(timing.allDeadRecheck));
     }
-    if (currentIsGroup) {
+    // build-114: only a group the user chose themselves is left to pick inside itself; one the core
+    // fell back to (a reload, a default) is replaced by a real server like any dead one
+    if (currentIsGroup && (onPreferred || preferred == null || preferredIsGroup)) {
       // lowest and balance pick inside themselves: the core is asked to test again, never overridden
       fails = 0;
       level = HappLiveness.warn;
@@ -556,7 +629,7 @@ List<({String tag, bool protocolFallback})> happRankReplacements({
 bool happCandidateConfirmed(List<int?> retests) => retests.isNotEmpty && retests.every((d) => d != null && d > 0);
 
 /// The protocol family of a server, for the fallback: what a censor blocks together.
-/// [type] the outbound type, [subtitle] as [happSubtitle] writes it ("VLESS / TCP / REALITY | JSON").
+/// [type] the outbound type, [subtitle] as [happSubtitle] writes it («VLESS · TCP · Reality»).
 String happProtocolFamily(String type, String subtitle) {
   final t = type.toLowerCase();
   final s = subtitle.toUpperCase();
@@ -566,7 +639,8 @@ String happProtocolFamily(String type, String subtitle) {
     'tuic' => 'tuic',
     'wireguard' || 'awg' => 'wireguard',
     'shadowsocks' || 'ss' => 'shadowsocks',
-    _ => s.contains('/ TLS') || s.endsWith('TLS') ? '$t-tls' : t,
+    // build-114: «VLESS · WS · TLS» (and the older «VLESS / WS / TLS | JSON»)
+    _ => RegExp(r'(^|[^A-Z])TLS([^A-Z]|$)').hasMatch(s) ? '$t-tls' : t,
   };
 }
 

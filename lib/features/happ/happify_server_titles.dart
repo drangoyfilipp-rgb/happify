@@ -46,14 +46,20 @@ bool happNameHasProtocol(String name, String type) {
 /// "Reality", "TLS"; "TCP" when it has neither.
 String happTransportDetail(Map<dynamic, dynamic> out) {
   final transport = out['transport'];
-  final t = transport is Map ? transport['type'] : null;
+  final stream = out['streamSettings'];
+  final t = transport is Map
+      ? transport['type']
+      : stream is Map
+      ? stream['network']
+      : null;
   if (t is String && t.isNotEmpty && t.toLowerCase() != 'tcp') {
     return switch (t.toLowerCase()) {
       'ws' => 'WS',
       'grpc' => 'gRPC',
       'http' => 'HTTP',
       'httpupgrade' => 'HTTPUpgrade',
-      'xhttp' => 'XHTTP',
+      'xhttp' || 'splithttp' => 'XHTTP',
+      'raw' => 'TCP',
       'quic' => 'QUIC',
       final x => x.toUpperCase(),
     };
@@ -63,6 +69,11 @@ String happTransportDetail(Map<dynamic, dynamic> out) {
     final reality = tls['reality'];
     if (reality is Map && reality['enabled'] == true) return 'Reality';
     if (tls['enabled'] == true) return 'TLS';
+  }
+  if (stream is Map) {
+    final sec = '${stream['security'] ?? ''}'.toLowerCase();
+    if (sec == 'reality') return 'Reality';
+    if (sec == 'tls') return 'TLS';
   }
   return 'TCP';
 }

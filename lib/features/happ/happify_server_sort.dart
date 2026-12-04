@@ -151,3 +151,31 @@ bool _isDigit(int c) => c >= 0x30 && c <= 0x39;
 final _lead = RegExp(r'^[^\p{L}\p{N}]+', unicode: true);
 
 String _nameKey(String name) => name.replaceAll(_flagPair, '').replaceFirst(_lead, '').toLowerCase().replaceAll('ё', 'е');
+
+/// Build-114 «Сортировать по пингу» (like Happ): pinned ones first (by the same rule among them),
+/// then the servers that answered, fastest first; then the untested; then the ones that gave no
+/// answer. Ties keep the subscription's order. The groups (lowest, balance) are rows of their own
+/// above these and never part of it.
+List<String> happLivePingOrder(List<HappSortItem> items, Set<String> pinned) {
+  int rank(int? ping) => ping == null ? 1 : (ping > 0 ? 0 : 2);
+  final sorted = [...items]
+    ..sort((a, b) {
+      final pa = pinned.contains(a.tag);
+      final pb = pinned.contains(b.tag);
+      if (pa != pb) return pa ? -1 : 1;
+      final r = rank(a.ping).compareTo(rank(b.ping));
+      if (r != 0) return r;
+      if (rank(a.ping) == 0) {
+        final m = a.ping!.compareTo(b.ping!);
+        if (m != 0) return m;
+      }
+      return a.index.compareTo(b.index);
+    });
+  return [for (final s in sorted) s.tag];
+}
+
+/// Build-114: how often the rows may move while results come in (they move together, not per result).
+const happLiveSortEvery = Duration(milliseconds: 300);
+
+/// Build-114: how long a row takes to slide to its new place.
+const happRowMoveDuration = Duration(milliseconds: 300);

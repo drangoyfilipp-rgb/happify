@@ -26,6 +26,7 @@ import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
 import 'package:hiddify/features/happ/happify_swipe_row.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
+import 'package:hiddify/features/happ/happify_row_motion.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
 import 'package:hiddify/features/happ/happify_server_titles.dart';
 import 'package:hiddify/features/happ/happ_ping_plan.dart';
@@ -490,23 +491,48 @@ class HappConnectedSinceKeeper extends HookConsumerWidget {
 /// A server of a profile's config: what Happ's row shows under its name, and where it is for a ping.
 typedef HappServer = ({String tag, String type, String subtitle, String detail, String? host, int? port});
 
+/// The servers of a profile's saved config, whatever its shape (build-114): a sing-box config, an
+/// Xray JSON config or an array of them (each named by its «remarks»), or a list of share links
+/// (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://, wireguard://), plain or base64.
+/// Before, only the sing-box shape was read: a subscription served as Xray JSON or links had no
+/// rows while disconnected and the bare «VLESS | JSON» label while connected.
 List<HappServer> happServersOf(String config) {
-  final json = jsonDecode(config);
-  if (json is! Map) return const [];
-  const notProxies = {'block', 'selector', 'urltest', 'custom', 'dns', 'direct'};
-  const builtIn = {'direct', 'bypass', 'block', 'select', 'lowest', 'balance'};
+  final text = config.trim();
+  Object? json;
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      json = jsonDecode(text);
+    } on FormatException {
+      json = null;
+    }
+  }
+  if (json is Map && json['remarks'] == null) return _singBoxServers(json);
+  if (json is Map) return [?_xrayServer(json)];
+  if (json is List) {
+    return [
+      for (final c in json)
+        if (c is Map) ?_xrayServer(c),
+    ];
+  }
+  return happServersOfLinks(text);
+}
+
+const _notProxies = {'block', 'selector', 'urltest', 'loadbalance', 'custom', 'dns', 'direct', 'freedom', 'blackhole', 'loopback'};
+const _builtIn = {'direct', 'bypass', 'block', 'select', 'lowest', 'balance'};
+
+List<HappServer> _singBoxServers(Map<dynamic, dynamic> json) {
   final servers = <HappServer>[];
   for (final key in const ['outbounds', 'endpoints']) {
     for (final out in json[key] as List? ?? const []) {
       if (out is! Map) continue;
       final tag = out['tag'] as String? ?? '';
-      final type = out['type'] as String? ?? '';
-      if (notProxies.contains(type) || builtIn.contains(tag) || tag.contains('§hide§')) continue;
+      final type = happOutboundType(happEffectiveOutbound(out));
+      if (_notProxies.contains(type) || _builtIn.contains(tag) || tag.contains('§hide§')) continue;
       servers.add((
         tag: tag,
         type: type,
         subtitle: happSubtitle(out),
-        detail: happTransportDetail(out),
+        detail: happTransportDetail(happEffectiveOutbound(out)),
         host: out['server'] as String?,
         port: (out['server_port'] as num?)?.toInt(),
       ));
@@ -515,37 +541,246 @@ List<HappServer> happServersOf(String config) {
   return servers;
 }
 
-String _protocolName(String type) => switch (type.toLowerCase()) {
-  'hysteria2' || 'hysteria' => 'HYSTERIA',
-  'shadowsocks' => 'SHADOWSOCKS',
-  'wireguard' => 'WIREGUARD',
-  final t => t.toUpperCase(),
-};
+/// One Xray config: its first proxy outbound, named by the config's «remarks».
+HappServer? _xrayServer(Map<dynamic, dynamic> cfg) {
+  final outs = cfg['outbounds'];
+  if (outs is! List) return null;
+  final out = outs.whereType<Map>().where((o) => !_notProxies.contains(happOutboundType(o)) && happOutboundType(o).isNotEmpty).firstOrNull;
+  if (out == null) return null;
+  final tag = (cfg['remarks'] ?? out['tag'] ?? '').toString();
+  if (tag.isEmpty || tag.contains('§hide§')) return null;
+  final settings = out['settings'];
+  Map<dynamic, dynamic>? first(String key) {
+    final l = settings is Map ? settings[key] : null;
+    return l is List && l.isNotEmpty && l.first is Map ? l.first as Map : null;
+  }
 
-/// "VLESS / TCP / REALITY | JSON", as Happ writes it.
+  final at = first('vnext') ?? first('servers') ?? first('peers');
+  return (
+    tag: tag,
+    type: happOutboundType(out),
+    subtitle: happSubtitle(out),
+    detail: happTransportDetail(out),
+    host: at?['address']?.toString(),
+    port: (at?['port'] as num?)?.toInt(),
+  );
+}
+
+/// %XX sequences decoded as UTF-8, anything else (raw Cyrillic, emoji) kept as it is; «+» is a space.
+String happPercentDecode(String v) {
+  final bytes = <int>[];
+  var i = 0;
+  while (i < v.length) {
+    final c = v.codeUnitAt(i);
+    if (c == 0x25 && i + 2 < v.length) {
+      final h = int.tryParse(v.substring(i + 1, i + 3), radix: 16);
+      if (h != null) {
+        bytes.add(h);
+        i += 3;
+        continue;
+      }
+    }
+    if (c == 0x2B) {
+      bytes.add(0x20);
+      i++;
+      continue;
+    }
+    // a character as it is, a surrogate pair kept whole
+    final end = c >= 0xD800 && c <= 0xDBFF && i + 1 < v.length ? i + 2 : i + 1;
+    bytes.addAll(utf8.encode(v.substring(i, end)));
+    i = end;
+  }
+  return utf8.decode(bytes, allowMalformed: true);
+}
+
+/// Share links, one per line, the whole text possibly base64 (build-114).
+List<HappServer> happServersOfLinks(String text) {
+  var body = text;
+  if (!body.contains('://')) {
+    try {
+      body = utf8.decode(base64.decode(base64.normalize(body.replaceAll(RegExp(r'\s'), ''))), allowMalformed: true);
+    } catch (_) {
+      return const [];
+    }
+  }
+  return [
+    for (final line in const LineSplitter().convert(body))
+      if (happServerOfLink(line.trim()) case final s? when s.tag.isNotEmpty) s,
+  ];
+}
+
+/// One share link as a row: its name (the #fragment), protocol, transport and security.
+HappServer? happServerOfLink(String link) {
+  final i = link.indexOf('://');
+  if (i <= 0) return null;
+  final scheme = link.substring(0, i).toLowerCase();
+  String decode(String v) => happPercentDecode(v);
+
+  if (scheme == 'vmess') {
+    try {
+      final raw = link.substring(i + 3).split('#').first;
+      final j = jsonDecode(utf8.decode(base64.decode(base64.normalize(raw.trim())), allowMalformed: true));
+      if (j is! Map) return null;
+      final tls = '${j['tls'] ?? ''}'.toLowerCase();
+      final out = {
+        'protocol': 'vmess',
+        'streamSettings': {'network': '${j['net'] ?? 'tcp'}', 'security': tls == 'tls' || tls == 'reality' ? tls : 'none'},
+      };
+      return (
+        tag: '${j['ps'] ?? ''}',
+        type: 'vmess',
+        subtitle: happSubtitle(out),
+        detail: happTransportDetail(out),
+        host: j['add']?.toString(),
+        port: int.tryParse('${j['port'] ?? ''}'),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+  final type = switch (scheme) {
+    'vless' => 'vless',
+    'trojan' => 'trojan',
+    'ss' => 'shadowsocks',
+    'hysteria2' || 'hy2' => 'hysteria2',
+    'hysteria' => 'hysteria',
+    'tuic' => 'tuic',
+    'wireguard' || 'wg' => 'wireguard',
+    'ssh' => 'ssh',
+    _ => null,
+  };
+  if (type == null) return null;
+  final hash = link.indexOf('#');
+  final name = hash < 0 ? '' : decode(link.substring(hash + 1)).trim();
+  final noName = hash < 0 ? link : link.substring(0, hash);
+  final query = <String, String>{};
+  final q = noName.indexOf('?');
+  if (q >= 0) {
+    for (final kv in noName.substring(q + 1).split('&')) {
+      final e = kv.indexOf('=');
+      if (e > 0) query[kv.substring(0, e).toLowerCase()] = decode(kv.substring(e + 1));
+    }
+  }
+  final authority = (q >= 0 ? noName.substring(i + 3, q) : noName.substring(i + 3)).split('/').first;
+  final hostPort = authority.contains('@') ? authority.substring(authority.lastIndexOf('@') + 1) : authority;
+  String? host;
+  int? port;
+  final m = RegExp(r'^\[?([^\]]+?)\]?:(\d+)$').firstMatch(hostPort);
+  if (m != null) {
+    host = m.group(1);
+    port = int.tryParse(m.group(2)!);
+  }
+  final out = {
+    'protocol': type,
+    'streamSettings': {'network': query['type'] ?? 'tcp', 'security': query['security'] ?? (type == 'trojan' ? 'tls' : 'none')},
+  };
+  return (tag: name, type: type, subtitle: happSubtitle(out), detail: happTransportDetail(out), host: host, port: port);
+}
+
+/// Build-114: the list the rows show for a subscription: the core's, else — while this
+/// subscription runs and the core's list reloads — the one it showed last; nothing when not running.
+OutboundGroup? happLiveOrLast({required OutboundGroup? live, required OutboundGroup? last, required bool activeAndRunning}) {
+  if (!activeAndRunning) return null;
+  if (live != null && live.items.isNotEmpty) return live;
+  return last ?? live;
+}
+
+/// Build-114 «Сортировать по пингу»: whether the rows take the new order now — the first time
+/// (or the rule changed), every [happLiveSortEvery] while a ping test runs, and once when it ends.
+/// Otherwise the order stays: a tap, a probe or the failover never moves a row.
+bool happLiveSortDue({required bool sameKey, required bool testing, required bool wasTesting, required DateTime? lastAt, required DateTime now}) {
+  if (!sameKey || lastAt == null) return true;
+  if (testing) return now.difference(lastAt) >= happLiveSortEvery;
+  return wasTesting;
+}
+
+/// The row's details by the core's tag: exactly, else by the name without the core's suffix and
+/// flag (the core may add «§ N» to names that repeat).
+HappServer? happServerDetail(Map<String, HappServer> byTag, Map<String, HappServer> byName, String tag) =>
+    byTag[tag] ?? byName[happCleanName(tag)];
+
+/// Build-114: the protocol label of a row, from the outbound's config (never its name):
+/// «VLESS · gRPC · Reality», «VLESS · TCP · Reality», «VMess · WS · TLS», «Trojan · TCP · TLS»,
+/// «Hysteria2», «Shadowsocks», «TUIC», «WireGuard»; XHTTP and HTTPUpgrade by their names. Reads the
+/// sing-box shape (type, transport.type, tls.reality / tls.enabled), the Xray shape (protocol,
+/// streamSettings.network / .security) and an «xray» outbound holding an Xray config. Unknown: the
+/// raw type, never nothing.
 String happSubtitle(Map<dynamic, dynamic> out) {
-  final type = (out['type'] as String? ?? '').toLowerCase();
-  final proto = _protocolName(type);
-  final transport = out['transport'];
-  final transportType = transport is Map ? transport['type'] : null;
-  final String net = transportType is String && transportType.isNotEmpty
-      ? transportType.toUpperCase()
-      : switch (type) {
-          'hysteria' || 'hysteria2' => 'HYSTERIA',
-          'tuic' => 'QUIC',
-          'wireguard' || 'awg' => 'UDP',
-          _ => 'TCP',
-        };
-  final tls = out['tls'];
-  final reality = tls is Map ? tls['reality'] : null;
-  final String? security = tls is! Map
-      ? null
-      : (reality is Map && reality['enabled'] == true)
-      ? 'REALITY'
-      : tls['enabled'] == true
-      ? 'TLS'
+  final o = happEffectiveOutbound(out);
+  final type = happOutboundType(o);
+  final proto = happProtocolLabel(type);
+  switch (type) {
+    case 'hysteria' || 'hysteria2' || 'hy2' || 'tuic' || 'wireguard' || 'awg' || 'wg' || 'ssh' || 'shadowsocks' || 'ss':
+      return proto;
+    case '':
+      return '—';
+  }
+  final transport = happTransportName(o);
+  final security = happSecurityName(o);
+  return [proto, transport, ?security].join(' · ');
+}
+
+/// The outbound a label is read from: an «xray» outbound's own Xray config when it holds one.
+Map<dynamic, dynamic> happEffectiveOutbound(Map<dynamic, dynamic> out) {
+  if ((out['type'] as Object?)?.toString().toLowerCase() == 'xray') {
+    for (final key in const ['xconfig', 'xray_outbound_json', 'xray_config']) {
+      final x = out[key];
+      if (x is Map) {
+        final outs = x['outbounds'];
+        if (outs is List) {
+          final first = outs.whereType<Map>().where((m) => m['protocol'] != null && m['protocol'] != 'freedom').firstOrNull;
+          if (first != null) return first;
+        }
+        if (x['protocol'] != null) return x;
+      }
+    }
+  }
+  return out;
+}
+
+/// The sing-box type, or the Xray protocol, in lower case ('' when neither).
+String happOutboundType(Map<dynamic, dynamic> o) =>
+    ((o['type'] ?? o['protocol']) as Object?)?.toString().trim().toLowerCase() ?? '';
+
+/// The transport: sing-box transport.type, Xray streamSettings.network; TCP when none.
+String happTransportName(Map<dynamic, dynamic> o) {
+  final transport = o['transport'];
+  final stream = o['streamSettings'] ?? o['stream_settings'];
+  final raw = transport is Map
+      ? transport['type']
+      : stream is Map
+      ? stream['network']
       : null;
-  return '${[proto, net, ?security].join(' / ')} | JSON';
+  final t = raw is String ? raw.trim().toLowerCase() : '';
+  return switch (t) {
+    '' || 'tcp' || 'raw' => 'TCP',
+    'ws' || 'websocket' => 'WS',
+    'grpc' || 'gun' => 'gRPC',
+    'http' || 'h2' => 'HTTP',
+    'httpupgrade' => 'HTTPUpgrade',
+    'xhttp' || 'splithttp' => 'XHTTP',
+    'quic' => 'QUIC',
+    'kcp' || 'mkcp' => 'mKCP',
+    final x => x.toUpperCase(),
+  };
+}
+
+/// The security: Reality, TLS, or null for none (sing-box tls{}, Xray streamSettings.security).
+String? happSecurityName(Map<dynamic, dynamic> o) {
+  final tls = o['tls'];
+  if (tls is Map) {
+    final reality = tls['reality'];
+    if (reality is Map && reality['enabled'] == true) return 'Reality';
+    if (tls['enabled'] == true) return 'TLS';
+    return null;
+  }
+  final stream = o['streamSettings'] ?? o['stream_settings'];
+  if (stream is Map) {
+    final sec = (stream['security'] as Object?)?.toString().toLowerCase() ?? '';
+    if (sec == 'reality') return 'Reality';
+    if (sec == 'tls' || sec == 'xtls') return 'TLS';
+  }
+  return null;
 }
 
 final happServersProvider = FutureProvider.autoDispose.family<List<HappServer>, String>((ref, profileId) async {
@@ -1331,9 +1566,19 @@ class HappServerList extends HookConsumerWidget {
     final activeId = ref.watch(activeProfileProvider.select((p) => p.valueOrNull?.id));
     final isActive = activeId == profile.id;
     final running = ref.watch(serviceRunningProvider);
-    final live = running && isActive ? ref.watch(proxiesOverviewNotifierProvider).valueOrNull : null;
+    final liveNow = running && isActive ? ref.watch(proxiesOverviewNotifierProvider).valueOrNull : null;
+    // build-114: the rows the core listed last stay while its list reloads (a switch, a restart):
+    // the card never shrinks for a moment, which threw the page back to the top
+    final lastLive = useRef<OutboundGroup?>(null);
+    final live = happLiveOrLast(live: liveNow, last: lastLive.value, activeAndRunning: running && isActive);
+    lastLive.value = running && isActive ? live : null;
     final offline = ref.watch(happServersProvider(profile.id)).valueOrNull ?? const <HappServer>[];
     final details = {for (final s in offline) s.tag: s};
+    final detailsByName = <String, HappServer>{};
+    for (final s in offline) {
+      detailsByName.putIfAbsent(happCleanName(s.tag), () => s);
+    }
+    HappServer? detailOf(String tag) => happServerDetail(details, detailsByName, tag);
     final order = {for (final (i, s) in offline.indexed) s.tag: i};
     final pins = pinnedSet(ref.watch(HappifyPrefs.pinnedServers));
     final showGroups = ref.watch(HappifyPrefs.showBalancers);
@@ -1351,6 +1596,14 @@ class HappServerList extends HookConsumerWidget {
     // the order the rows had last, kept while this card's ping test runs (by ping, the rows move
     // once, when it is done, rather than with every result)
     final lastOrder = useRef<({String key, List<String> tags})?>(null);
+    // build-114 «Сортировать по пингу»: when the rows last moved, whether a test ran then, and the
+    // one timer that brings the next move while results keep coming
+    final livePingSort = ref.watch(HappifyPrefs.livePingSort);
+    final liveSortAt = useRef<DateTime?>(null);
+    final liveSortWasTesting = useRef(false);
+    final liveSortTimer = useRef<Timer?>(null);
+    final liveSortTick = useState(0);
+    useEffect(() => () => liveSortTimer.value?.cancel(), const []);
     final picked = useState<String?>(null);
     // the row the user just tapped: a small spinner on it until the core has switched
     final switching = useState<String?>(null);
@@ -1418,8 +1671,8 @@ class HappServerList extends HookConsumerWidget {
                 (
                   tag: p.tag,
                   name: cleanOf(p.tagDisplay.isEmpty ? p.tag : p.tagDisplay),
-                  type: details[p.tag]?.type ?? p.typeWithoutStatus,
-                  detail: details[p.tag]?.detail ?? '',
+                  type: detailOf(p.tag)?.type ?? p.typeWithoutStatus,
+                  detail: detailOf(p.tag)?.detail ?? '',
                 ),
           ])
         : happServerTitles([for (final s in offline) (tag: s.tag, name: cleanOf(s.tag), type: s.type, detail: s.detail)]);
@@ -1574,15 +1827,18 @@ class HappServerList extends HookConsumerWidget {
       };
       // «Лучшие для Gemini» sorted this card, while its results are fresh
       final useGemini = geminiSorted && byGemini.isNotEmpty;
-      final fresh = useGemini ? happSortServersGemini(items, byGemini, pins) : happSortServers(items, sortRule, pins);
-      final key = '${useGemini ? 'gemini' : sortRule.name}|${(pins.toList()..sort()).join(',')}';
+      final byPing = livePingSort && !useGemini;
+      final fresh = useGemini
+          ? happSortServersGemini(items, byGemini, pins)
+          : byPing
+          ? happLivePingOrder(items, pins)
+          : happSortServers(items, sortRule, pins);
+      final key = '${useGemini ? 'gemini' : byPing ? 'live-ping' : sortRule.name}|${(pins.toList()..sort()).join(',')}';
       final last = lastOrder.value;
-      // the rows keep their places while a test runs, and move once, when it is done
-      final testing = (sortRule == ProxiesSort.delay && pending != null) || geminiTesting.isNotEmpty;
-      if (testing && last != null && last.key == key) {
+      List<String> keep(List<String> lastTags) {
         final present = fresh.toSet();
         final kept = [
-          for (final t in last.tags)
+          for (final t in lastTags)
             if (present.contains(t)) t,
         ];
         final keptSet = kept.toSet();
@@ -1592,6 +1848,38 @@ class HappServerList extends HookConsumerWidget {
             if (!keptSet.contains(t)) t,
         ];
       }
+
+      if (byPing) {
+        // build-114 «Сортировать по пингу»: the rows move together every ~300 ms while a ping test
+        // brings results, and once when it ends; a tap, a probe or the failover never moves a row
+        final testingNow = pending != null;
+        final now = DateTime.now();
+        final due = happLiveSortDue(
+          sameKey: last != null && last.key == key,
+          testing: testingNow,
+          wasTesting: liveSortWasTesting.value,
+          lastAt: liveSortAt.value,
+          now: now,
+        );
+        liveSortWasTesting.value = testingNow;
+        if (!due && last != null) {
+          if (testingNow && !(liveSortTimer.value?.isActive ?? false)) {
+            final wait = happLiveSortEvery - now.difference(liveSortAt.value ?? now);
+            liveSortTimer.value = Timer(wait.isNegative ? Duration.zero : wait, () {
+              if (isMounted()) liveSortTick.value++;
+            });
+          }
+          final tags = keep(last.tags);
+          lastOrder.value = (key: key, tags: tags);
+          return tags;
+        }
+        liveSortAt.value = now;
+        lastOrder.value = (key: key, tags: fresh);
+        return fresh;
+      }
+      // the rows keep their places while a test runs, and move once, when it is done
+      final testing = (sortRule == ProxiesSort.delay && pending != null) || geminiTesting.isNotEmpty;
+      if (testing && last != null && last.key == key) return keep(last.tags);
       lastOrder.value = (key: key, tags: fresh);
       return fresh;
     }
@@ -1622,8 +1910,7 @@ class HappServerList extends HookConsumerWidget {
           byTag[tag]!,
       ];
       final selected = switching.value ?? live.selected;
-      Widget row(OutboundInfo proxy) => HappSwipeRow(
-        key: ValueKey(proxy.tag),
+      Widget liveRow(OutboundInfo proxy) => HappSwipeRow(
         id: '${profile.id}|${proxy.tag}',
         onHide: proxy.isGroup || proxy.tag == live.selected || proxy.tag == selected
             ? null
@@ -1643,7 +1930,7 @@ class HappServerList extends HookConsumerWidget {
                 members: servers.length,
                 ru: Localizations.maybeLocaleOf(context)?.languageCode == 'ru',
               )
-            : details[proxy.tag]?.subtitle ?? '${proxy.typeWithoutStatus.toUpperCase()} | JSON',
+            : detailOf(proxy.tag)?.subtitle ?? happProtocolLabel(proxy.typeWithoutStatus.isEmpty ? '—' : proxy.typeWithoutStatus),
         ping: proxy.isGroup
             ? happCoreDelay(proxy)
             : happRowPing(gemini: gem(proxy.tag), core: happCoreMeasure(proxy), probe: probeOf(proxy.tag), cached: happCoreDelay(proxy)),
@@ -1662,6 +1949,8 @@ class HappServerList extends HookConsumerWidget {
         colors: c,
         ),
       );
+      // build-114: each row slides to its new place when the order changes (stable key per server)
+      Widget row(OutboundInfo proxy) => HappMoveOnReorder(key: ValueKey(proxy.tag), child: liveRow(proxy));
       final hiddenHere = hidden.where((t) => byTag.containsKey(t) && t != live.selected).length;
       return Column(
         mainAxisSize: MainAxisSize.min,
@@ -1698,8 +1987,7 @@ class HappServerList extends HookConsumerWidget {
     ];
     final hiddenOffline = hidden.where((t) => details.containsKey(t) && t != saved).length;
     // the core makes lowest and balance itself; listed here too when the user asked for them
-    Widget offlineRow(({String tag, String subtitle, IconData? icon}) s) => HappSwipeRow(
-      key: ValueKey(s.tag),
+    Widget offlineSwipeRow(({String tag, String subtitle, IconData? icon}) s) => HappSwipeRow(
       id: '${profile.id}|${s.tag}',
       onHide: s.icon != null || s.tag == saved ? null : () => hideServer(s.tag),
       onTest: s.icon != null ? null : () => testOne(s.tag),
@@ -1723,6 +2011,8 @@ class HappServerList extends HookConsumerWidget {
       colors: c,
       ),
     );
+    Widget offlineRow(({String tag, String subtitle, IconData? icon}) s) =>
+        HappMoveOnReorder(key: ValueKey(s.tag), child: offlineSwipeRow(s));
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [

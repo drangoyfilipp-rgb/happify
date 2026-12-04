@@ -13,6 +13,7 @@ import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
 import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
@@ -227,7 +228,8 @@ class HappFailoverRuntime with InfraLogger {
     @visibleForTesting this.warmEvery = const Duration(minutes: 3),
     @visibleForTesting this.backgroundChecks = true,
     @visibleForTesting this.guardEvery = const Duration(seconds: 5),
-    @visibleForTesting this.busyMax = const Duration(minutes: 2),
+    // build-114: a search now ends within ~30 s; a minute is plenty before the guard drops a check
+    @visibleForTesting this.busyMax = const Duration(minutes: 1),
     @visibleForTesting this.trialSettle = const Duration(milliseconds: 800),
     @visibleForTesting Future<HappDirectProbe?> Function(List<String> urls, {Duration timeout})? directProbe,
     this.fallbackProbe,
@@ -392,7 +394,7 @@ class HappFailoverRuntime with InfraLogger {
       if (machine.screenOn) unawaited(refreshWarm());
     });
     Timer(const Duration(seconds: 20), () {
-      if (!_disposed) unawaited(refreshWarm());
+      if (!_disposed && machine.screenOn) unawaited(refreshWarm());
     });
     // Wi-Fi ⇄ mobile data: the route changed, the server in use is probed at once
     _networkTimer = Timer.periodic(const Duration(seconds: 15), (_) => unawaited(_checkNetwork()));
@@ -462,14 +464,15 @@ class HappFailoverRuntime with InfraLogger {
   @visibleForTesting
   Future<void> refreshWarm() async {
     final group = _group;
-    if (_disposed || _warming || group == null) return;
+    if (_disposed || _warming || group == null || _racing > 0) return;
     _warming = true;
+    final cancel = _warmCancel = Completer<void>();
     try {
       final now = DateTime.now();
       final geminiMode = ref.read(HappifyPrefs.geminiMode);
       final tags = [
-        for (final p in group.items)
-          if (!p.isGroup && p.isVisible && p.tag != machine.current && !machine.isBad(p.tag, now)) p.tag,
+        for (final t in happFailoverPool(group.items, current: machine.current))
+          if (!machine.isBad(t, now)) t,
       ];
       final blocked = geminiMode
           ? happGeminiPools(ref.read(happGeminiCache), profileId, tags, now).blocked
@@ -477,8 +480,9 @@ class HappFailoverRuntime with InfraLogger {
       final delays = await _probeMany([
         for (final t in tags)
           if (!blocked.contains(t)) t,
-      ]);
-      if (!_disposed) warm.update(delays, DateTime.now());
+      ], cancel: cancel);
+      // a round a race called off is partial: what it measured is kept by the rows, not as the list
+      if (!_disposed && !cancel.isCompleted) warm.update(delays, DateTime.now());
     } catch (e) {
       loggy.debug('failover: background check failed: $e');
     } finally {
@@ -506,6 +510,7 @@ class HappFailoverRuntime with InfraLogger {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
+    _offUserTimer?.cancel();
     _guard?.cancel();
     _warmTimer?.cancel();
     _networkTimer?.cancel();
@@ -536,16 +541,20 @@ class HappFailoverRuntime with InfraLogger {
     if (!_started) {
       _started = true;
       final saved = _savedChoice(group);
-      _apply(
-        machine.start(
-          current: selected,
-          currentIsGroup: _itemIsGroup(group, selected),
-          preferred: saved,
-          preferredIsGroup: saved == null ? null : _itemIsGroup(group, saved),
-        ),
+      final step = machine.start(
+        current: selected,
+        currentIsGroup: _itemIsGroup(group, selected),
+        preferred: saved,
+        preferredIsGroup: saved == null ? null : _itemIsGroup(group, saved),
+        restoreFromGroup: ref.read(HappifyPrefs.rememberLastServer),
       );
+      if (step.switchTo != null) {
+        _log('the core came up on the group [$selected], not the user\'s choice: back to [${step.switchTo}]');
+      }
+      _apply(step);
       return;
     }
+    if (_trialing) return;
     final own = _ourSwitch;
     if (own != null) {
       if (selected == own) {
@@ -565,6 +574,36 @@ class HappFailoverRuntime with InfraLogger {
     // user's choice (that comes only as a HappUserPick)
     loggy.debug('failover: the core selected [$selected]');
     _apply(machine.coreSelected(selected, isGroup: _itemIsGroup(group, selected), now: DateTime.now()));
+    // build-114: whether the user's own server is to come back is decided a moment later, once a
+    // pick of theirs that this report may belong to has arrived (it comes just after the core's)
+    _offUserTimer?.cancel();
+    final epoch = _epoch;
+    _offUserTimer = Timer(happOffUserSettle, () => _checkOffUser(selected, epoch));
+  }
+
+  Timer? _offUserTimer;
+
+  /// Build-114: the core still has [selected], not the user's server, [happOffUserSettle] after it
+  /// reported it, and the user picked nothing meanwhile: their fresh pick is put back (something
+  /// else moved it), or — a group they never picked (the subscription's default after a reload) —
+  /// their server of this subscription.
+  void _checkOffUser(String selected, int epoch) {
+    final group = _group;
+    if (_disposed || group == null || epoch != _epoch || _busy || _trialing) return;
+    if (machine.current != selected || group.selected != selected || HappSwitchActivity.busy) return;
+    final now = DateTime.now();
+    final again = machine.reassertPick(now: now);
+    if (again != null) {
+      _log('[$selected] selected by something else seconds after the user picked [${again.switchTo}]: the user\'s pick put back');
+      _apply(again);
+      return;
+    }
+    if (!_itemIsGroup(group, selected) || !machine.autoSwitch || !ref.read(HappifyPrefs.rememberLastServer)) return;
+    if (machine.preferred == selected) return;
+    final saved = _savedChoice(group);
+    if (saved == null || saved == selected || _itemIsGroup(group, saved)) return;
+    _log('the core is on the group [$selected], which the user did not pick: back to their [$saved]');
+    _apply(machine.backToUser(saved));
   }
 
   void _onUserPick(HappUserPick pick) {
@@ -584,7 +623,8 @@ class HappFailoverRuntime with InfraLogger {
       machine.preferredIsGroup = isGroup;
       return;
     }
-    _apply(machine.userSelected(pick.outboundTag, isGroup: isGroup));
+    _log('the user picked [${pick.outboundTag}]: held ${machine.timing.userHold.inSeconds} s, never switched away by itself meanwhile');
+    _apply(machine.userSelected(pick.outboundTag, isGroup: isGroup, now: DateTime.now()));
   }
 
   /// The apps' failed connections through the tunnel lately (build-112), for [happJudgeProbe].
@@ -737,10 +777,13 @@ class HappFailoverRuntime with InfraLogger {
       if (!unavailable) _record(current, delay);
       if (!unavailable && !_disposed && epoch == _epoch) {
         // the first miss: the candidates are made fresh meanwhile, so a switch needs no full probe
-        if (backgroundChecks && delay == null && machine.fails == 0 && warm.due(DateTime.now(), every: const Duration(seconds: 90))) {
+        if (backgroundChecks && machine.screenOn && delay == null && machine.fails == 0 && warm.due(DateTime.now(), every: const Duration(seconds: 90))) {
           unawaited(refreshWarm());
         }
         final probed = machine.onProbe(ok: delay != null, now: DateTime.now());
+        if (delay == null && machine.userHeld(DateTime.now())) {
+          _log('[$current] no answer, but the user picked it moments ago: kept until ${machine.userHoldUntil!.toIso8601String().substring(11, 19)}');
+        }
         step = probed;
         final pref = machine.preferred;
         // режим «Gemini»: never back to a server where Gemini is blocked
@@ -837,45 +880,176 @@ class HappFailoverRuntime with InfraLogger {
     }
   }
 
+  /// Build-114: a candidate that answered the race moments ago (the switch takes it at once).
+  ({String tag, DateTime at})? _preconfirmed;
+
+  /// The server in use is down (two misses): is it the server or the internet? Build-114: the
+  /// direct check and a race of the best candidates run AT ONCE; the first candidate that answers
+  /// settles it (the internet works, and that is where to go) — the direct check never holds a
+  /// switch up. Before, the direct check (up to 5 s + 1.5 s) ran first, then 6 more servers (5 s).
   Future<void> _checkDirect() async {
     if (_disposed) return;
     final token = _enter();
     final epoch = _epoch;
+    final sw = Stopwatch()..start();
     var ok = false;
     var detail = '';
-    var serversAnswer = <String>[];
+    String? winner;
+    var apiDown = false;
     try {
-      final r = await _directWorks();
-      ok = r.ok;
-      detail = r.detail;
-      if (!ok && !_disposed && epoch == _epoch) {
-        // build-112: the direct check is never the last word — when other servers answer through
-        // the core, the internet is there and the server in use is what failed
-        serversAnswer = await _anyServerAnswers();
+      final order = _candidateOrder(DateTime.now());
+      _log('dead confirmed on [${machine.current}]; direct check + race of ${order.take(happRaceBatch * 2).length} candidates');
+      final decided = Completer<void>();
+      // build-114: the race is called off once the decision is made without it (the direct check
+      // said yes first, or the decision timed out): its probes never overlap the search that follows
+      final stopRace = Completer<void>();
+      final directF = _directWorks().then((r) {
+        ok = r.ok;
+        detail = r.detail;
+        if (r.ok && !decided.isCompleted) decided.complete();
+      }).catchError((Object _) {});
+      final raceF = _race(
+            order.take(happRaceBatch * 2).toList(),
+            budget: happRaceTimeout * 2 + const Duration(milliseconds: 500),
+            stop: stopRace.future,
+          )
+          .then((r) {
+            winner = r.winner;
+            apiDown = r.apiDown;
+            if (r.winner != null && !decided.isCompleted) decided.complete();
+          })
+          .catchError((Object _) {});
+      // the first «yes», or both done
+      // never longer than [happDecideMax]: a direct check that hangs decides nothing
+      await Future.any<void>([
+        decided.future,
+        Future.wait([directF, raceF]),
+      ]).timeout(happDecideMax, onTimeout: () {});
+      if (winner == null && !stopRace.isCompleted) {
+        stopRace.complete();
+        // the race lets go of its probes at once; its answer (if any) is not waited for
+        if (ok) _log('direct check answered first: the candidate race called off');
       }
     } catch (e, st) {
       loggy.warning('failover: direct check failed', e, st);
     }
     _leave(token);
     if (_disposed || epoch != _epoch) return;
-    final decision = happDirectDecision(directOk: ok, serversAnswering: serversAnswer.length);
+    final w = winner;
+    if (w != null) _preconfirmed = (tag: w, at: DateTime.now());
+    // build-114: the API not answering for the candidates says nothing about the internet: the
+    // search goes on (it tries candidates by switching) rather than «нет интернета»
+    final decision = happDirectDecision(directOk: ok, serversAnswering: w != null ? 1 : 0) || (apiDown && fallbackProbe != null);
     _log(
-      '[${machine.current}] does not answer; internet without VPN: ${ok ? 'works ($detail)' : 'no answer ($detail)'}'
-      '${ok ? '' : '; other servers answering: ${serversAnswer.length}${serversAnswer.isEmpty ? '' : ' (${serversAnswer.take(3).map(happCleanName).join(', ')})'}'}'
+      '[${machine.current}] dead; ${sw.elapsedMilliseconds} ms: '
+      '${w != null ? 'candidate [$w] answers' : ok ? 'internet without VPN works ($detail)' : apiDown ? 'core API not answering for candidates' : 'no candidate, no direct answer ($detail)'}'
       ' → ${decision ? 'switching' : 'no internet, the server stays'}',
     );
-    if (!ok && decision) {
-      _note((
-        ru: 'Интернет напрямую не ответил, но другие серверы отвечают — переключаю',
-        en: 'The direct check got no answer, but other servers do — switching',
-      ));
-    } else if (!decision) {
+    if (!decision) {
       _note((
         ru: 'Нет интернета: не ответили ни сервер, ни сайты напрямую, ни другие серверы — сервер не меняю',
         en: 'No internet: neither the server, the sites directly nor other servers answered — the server stays',
       ));
     }
     _apply(machine.onDirect(ok: decision, now: DateTime.now()));
+  }
+
+  /// Build-114: the servers to move to, best first: in the Gemini mode the Gemini-OK ones first
+  /// and never a blocked one; then by the newest measurement the list shows (or the background
+  /// round), fastest first; the unmeasured after; the ones marked bad (failed minutes ago) last —
+  /// a stale mark never leaves nothing to try.
+  List<String> _candidateOrder(DateTime now) {
+    final group = _group;
+    final current = machine.current;
+    if (group == null) return const [];
+    final geminiMode = ref.read(HappifyPrefs.geminiMode);
+    // build-114: never a group (lowest, balance, a subscription's own auto-select) the user did not pick
+    final tags = happFailoverPool(group.items, current: current);
+    final pools = happGeminiPools(ref.read(happGeminiCache), profileId, tags, now);
+    final measures = _rowMeasures(group, now);
+    final warmDelays = warm.fresh(now, exclude: {?current});
+    return happCandidateOrder(
+      tags: tags,
+      ms: {
+        for (final t in tags) t: (measures[t]?.ms ?? 0) > 0 ? measures[t]!.ms : warmDelays[t],
+      },
+      dead: {
+        for (final t in tags)
+          if ((measures[t]?.ms ?? 0) < 0 && measures[t] != null) t,
+      },
+      bad: {for (final t in tags) if (machine.isBad(t, now)) t},
+      gemini: geminiMode ? pools.gemini : const {},
+      blocked: geminiMode ? pools.blocked : const {},
+    );
+  }
+
+  /// Build-114: [order] probed through the core in batches of [happRaceBatch] at once
+  /// ([happRaceTimeout] each); the first that answers wins and the rest of its batch is called off.
+  /// [apiDown]: the core's API answered none of them at all.
+  /// [stop]: called off from outside — the probes under way are dropped at once, no new batch.
+  Future<({String? winner, bool apiDown})> _race(List<String> order, {required Duration budget, Future<void>? stop}) async {
+    final sw = Stopwatch()..start();
+    var answeredApi = false;
+    var asked = 0;
+    var stopped = false;
+    Completer<void>? batchCancel;
+    Completer<String?>? batchWon;
+    unawaited(
+      stop?.then((_) {
+        stopped = true;
+        final c = batchCancel;
+        if (c != null && !c.isCompleted) c.complete();
+        final w = batchWon;
+        if (w != null && !w.isCompleted) w.complete(null);
+      }),
+    );
+    // build-114: one search's probes at a time — the background round lets go while a race runs
+    _racing++;
+    _stopWarm();
+    try {
+    for (var i = 0; i < order.length; i += happRaceBatch) {
+      if (_disposed || stopped || sw.elapsed >= budget) break;
+      final slice = order.sublist(i, i + happRaceBatch > order.length ? order.length : i + happRaceBatch);
+      final cancel = batchCancel = Completer<void>();
+      final won = batchWon = Completer<String?>();
+      var left = slice.length;
+      for (final t in slice) {
+        asked++;
+        unawaited(
+          api
+              .delay(t, url: testUrl, timeout: happRaceTimeout, cancel: cancel.future)
+              .then<void>(
+                (d) {
+                  answeredApi = true;
+                  if (cancel.isCompleted && !won.isCompleted) return;
+                  _record(t, d);
+                  if ((d ?? 0) > 0 && !won.isCompleted) won.complete(t);
+                },
+                onError: (Object _) {},
+              )
+              .whenComplete(() {
+                if (--left == 0 && !won.isCompleted) won.complete(null);
+              }),
+        );
+      }
+      final w = await won.future.timeout(happRaceTimeout + const Duration(seconds: 2), onTimeout: () => null);
+      if (!cancel.isCompleted) cancel.complete();
+      _log('race ${slice.map(happCleanName).join(', ')} → ${w == null ? (stopped ? 'called off' : 'none') : '[$w] first'} (${sw.elapsedMilliseconds} ms)');
+      if (w != null) return (winner: w, apiDown: false);
+    }
+    return (winner: null, apiDown: !stopped && asked > 0 && !answeredApi);
+    } finally {
+      _racing--;
+    }
+  }
+
+  /// Races under way (build-114): the background round waits for them.
+  int _racing = 0;
+  Completer<void>? _warmCancel;
+
+  void _stopWarm() {
+    final c = _warmCancel;
+    if (c != null && !c.isCompleted) c.complete();
   }
 
   Future<void> _pickReplacement() async {
@@ -903,15 +1077,20 @@ class HappFailoverRuntime with InfraLogger {
         serversSub.close();
       }
       final byTag = {for (final d in details) d.tag: d};
+      final byName = <String, HappServer>{};
+      for (final d in details) {
+        byName.putIfAbsent(happCleanName(d.tag), () => d);
+      }
+      HappServer? detailOf(String tag) => happServerDetail(byTag, byName, tag);
       final now = DateTime.now();
       final servers = <HappFailoverServer>[
         for (final p in group.items)
-          if (!p.isGroup && p.isVisible)
+          if (!happIsGroupItem(p) && p.isVisible)
             (
               tag: p.tag,
               family: happProtocolFamily(
-                byTag[p.tag]?.type ?? p.typeWithoutStatus,
-                byTag[p.tag]?.subtitle ?? p.typeWithoutStatus.toUpperCase(),
+                detailOf(p.tag)?.type ?? p.typeWithoutStatus,
+                detailOf(p.tag)?.subtitle ?? p.typeWithoutStatus.toUpperCase(),
               ),
               country:
                   happCountryFromName(p.tagDisplay.isEmpty ? p.tag : p.tagDisplay) ??
@@ -920,104 +1099,35 @@ class HappFailoverRuntime with InfraLogger {
       ];
       // режим «Gemini»: a server Google said no to is never a candidate; the Gemini ones go first
       final geminiMode = ref.read(HappifyPrefs.geminiMode);
-      final pools = happGeminiPools(ref.read(happGeminiCache), profileId, [for (final s in servers) s.tag], now);
-      final toTest = [
-        for (final s in servers)
-          if (s.tag != current && !machine.isBad(s.tag, now) && !(geminiMode && pools.blocked.contains(s.tag))) s.tag,
-      ];
-      // build-110: the servers verified alive in the background first (the switch is near instant);
-      // only when none of them passes its re-test is the whole subscription probed now
-      final warmDelays = warm.fresh(now, exclude: {current, ...toTest.where((t) => machine.isBad(t, now))})
-        ..removeWhere((t, _) => !toTest.contains(t));
-      // build-112: what the rows show (the newest measurement of each server, whoever made it) is
-      // the first source: a server the list shows alive is tried first, never ignored
-      final rowMeasures = _rowMeasures(group, now);
-      final rowAlive = happAliveByRows(
-        {for (final t in toTest) t: rowMeasures[t]},
-        exclude: {current},
-      );
-      final rowDelays = <String, int?>{for (final t in rowAlive) t: rowMeasures[t]!.ms};
-      _log(
-        '[$current] down; candidates ${toTest.length} (gemini mode: $geminiMode, blocked ${pools.blocked.length}); '
-        'alive by the list: ${rowAlive.take(5).map(happCleanName).join(', ')}${rowAlive.isEmpty ? 'none' : ''}; '
-        'warm: ${warmDelays.length}',
-      );
-      var allFailed = false;
-      final rounds = <Future<Map<String, int?>> Function()>[
-        if (rowDelays.isNotEmpty) () async => rowDelays,
-        if (warmDelays.isNotEmpty) () async => warmDelays,
-        () async {
-          final probed = await _probeMany([
-            for (final t in toTest)
-              if (!machine.isBad(t, DateTime.now())) t,
-          ]);
-          warm.update(probed, DateTime.now());
-          allFailed = happAllProbesFailed(probed);
-          _log(
-            'probed ${probed.length}: ${probed.values.where((d) => (d ?? 0) > 0).length} answered'
-            '${allFailed ? ' — every probe failed at once: treated as a measurement failure' : ''}',
-          );
-          // a candidate that did not answer waits a few minutes before it is tried again; not when
-          // every one failed at once (that is the probe, not the servers)
-          if (!allFailed) {
-            machine.markBad([
-              for (final e in probed.entries)
-                if ((e.value ?? 0) <= 0) e.key,
-            ], DateTime.now());
-          }
-          return probed;
-        },
-      ];
-      for (final round in rounds) {
-        if (_disposed || epoch != _epoch || choice != null) break;
-        final delays = await round();
-        final order = happGeminiFailoverOrder(
-          geminiMode: geminiMode,
-          current: current,
-          servers: servers,
-          delays: delays,
-          pools: pools,
-        );
-        final primaryTags = {for (final c in order.primary) c.tag};
-        // the best ones, each re-tested right before the switch: an answer from minutes ago is not
-        // enough (that is how the failover used to land on a dead server)
-        for (final candidate in [...order.primary, ...order.fallback]) {
-          if (_disposed || epoch != _epoch) break;
-          int? d;
-          try {
-            d = await api.delay(candidate.tag, url: testUrl, timeout: happCandidateTimeout);
-          } on HappClashUnavailable {
-            d = null;
-          }
-          if (happCandidateConfirmed([d])) {
-            choice = candidate;
-            // a notice only when Gemini servers were known and none of them is alive
-            geminiFallback = happGeminiFellBack(
-              geminiMode: geminiMode,
-              pools: pools,
-              chosen: candidate.tag,
-              primary: primaryTags,
-            );
-            break;
-          }
-          _log('candidate [${candidate.tag}] failed its re-test through the core API');
-          if (!allFailed) machine.markBad([candidate.tag], DateTime.now());
-          warm.drop(candidate.tag);
-        }
+      final pools = happGeminiPools(ref.read(happGeminiCache), profileId, [for (final sv in servers) sv.tag], now);
+      final order = _candidateOrder(now);
+      final sw = Stopwatch()..start();
+      // build-114, 1: the candidate the race confirmed a moment ago — taken at once, no re-probe
+      final pre = _preconfirmed;
+      _preconfirmed = null;
+      if (pre != null && pre.tag != current && now.difference(pre.at) < happPreconfirmedFor && order.contains(pre.tag)) {
+        choice = (tag: pre.tag, protocolFallback: false);
+        _log('[$current] down → [${pre.tag}] (answered ${now.difference(pre.at).inMilliseconds} ms ago)');
+      } else {
+        // 2: the candidates raced, four at a time, 3 s each, the first answer wins (≤ ~15 s)
+        _log('[$current] down; racing ${order.length} candidates (gemini mode: $geminiMode, blocked ${pools.blocked.length}): ${order.take(6).map(happCleanName).join(', ')}');
+        final r = await _race(order, budget: happPickBudget);
+        if (r.winner != null) choice = (tag: r.winner!, protocolFallback: false);
       }
-      // build-112: the core's API said no to everything (or nothing could be re-tested), yet the
-      // server in use is dead: each candidate is tried for real — selected and probed through the
-      // local port — the ones the list shows alive first, then those whose address takes a TCP
-      // connection, then the rest
-      if (choice == null && !_disposed && epoch == _epoch && fallbackProbe != null && toTest.isNotEmpty) {
-        final order = await _trialOrder(toTest, rowAlive, details: byTag);
-        _log('no candidate confirmed by the core API; trying by switching: ${order.take(happTrialMax).map(happCleanName).join(', ')}');
-        final picked = await _trialBySwitching(group.tag, current, order.take(happTrialMax).toList(), epoch);
-        if (picked != null) {
-          choice = (tag: picked, protocolFallback: false);
-          geminiFallback = geminiMode && pools.gemini.isNotEmpty && !pools.gemini.contains(picked);
-        }
+      // 3: the core's API confirmed none: the best few tried for real — selected and probed through
+      // the local port (the apps' own path)
+      if (choice == null && !_disposed && epoch == _epoch && fallbackProbe != null && order.isNotEmpty) {
+        final measures = _rowMeasures(group, DateTime.now());
+        final trial = await _trialOrder(order, [for (final t in order) if ((measures[t]?.ms ?? 0) > 0) t], details: byTag);
+        _log('no candidate answered the core API; trying by switching: ${trial.take(happTrialMax).map(happCleanName).join(', ')}');
+        final picked = await _trialBySwitching(group.tag, current, trial.take(happTrialMax).toList(), epoch);
+        if (picked != null) choice = (tag: picked, protocolFallback: false);
       }
+      final c = choice;
+      if (c != null) {
+        geminiFallback = geminiMode && pools.gemini.isNotEmpty && !pools.gemini.contains(c.tag);
+      }
+      _log('search took ${sw.elapsedMilliseconds} ms → ${c?.tag ?? 'nothing'}');
       done = true;
     } catch (e, st) {
       loggy.warning('failover: looking for a replacement failed', e, st);
@@ -1103,6 +1213,10 @@ class HappFailoverRuntime with InfraLogger {
   Future<String?> _trialBySwitching(String groupTag, String current, List<String> order, int epoch) async {
     final repo = ref.read(proxyRepositoryProvider);
     var moved = false;
+    // build-114: the core reporting a trial selection is not «another part of the app moved it»
+    // (that used to make the search end silently with the machine on a trial server)
+    _trialing = true;
+    try {
     for (final tag in order) {
       if (_disposed || epoch != _epoch) return null;
       _ourSwitch = tag;
@@ -1119,7 +1233,7 @@ class HappFailoverRuntime with InfraLogger {
       }
       moved = true;
       await Future<void>.delayed(trialSettle);
-      final viaPort = await _portProbe();
+      final viaPort = await _portProbe().timeout(happTrialProbeTimeout, onTimeout: () => null);
       _log('trial: [$tag] through the local port → ${viaPort ?? 'unknown'}');
       if (viaPort != null) _record(tag, viaPort ? _lastPortMs : null);
       if (viaPort == true) return tag;
@@ -1133,49 +1247,50 @@ class HappFailoverRuntime with InfraLogger {
       _log('trial: nothing answered, [$current] selected back');
     }
     return null;
+    } finally {
+      _trialing = false;
+    }
   }
 
-  /// Build-112: up to six other servers through the core, the ones the list shows alive first; the
-  /// ones that answered.
-  Future<List<String>> _anyServerAnswers() async {
-    final group = _group;
-    final current = machine.current;
-    if (group == null) return const [];
-    final now = DateTime.now();
-    final measures = _rowMeasures(group, now);
-    final tags = [
-      for (final p in group.items)
-        if (!p.isGroup && p.isVisible && p.tag != current) p.tag,
-    ];
-    final alive = happAliveByRows({for (final t in tags) t: measures[t]});
-    final order = [...alive, ...tags.where((t) => !alive.contains(t))].take(6).toList();
-    final probed = await _probeMany(order);
-    final ok = [
-      for (final e in probed.entries)
-        if ((e.value ?? 0) > 0) e.key,
-    ];
-    if (ok.isNotEmpty) warm.update(probed, DateTime.now());
-    return ok;
-  }
+  /// A switch-and-probe trial is under way (build-114): the core's reports are the trial's own.
+  bool _trialing = false;
 
   /// A probe of each of [tags], six at a time.
-  Future<Map<String, int?>> _probeMany(List<String> tags) async {
+  Future<Map<String, int?>> _probeMany(List<String> tags, {Completer<void>? cancel}) async {
     final out = <String, int?>{};
     var next = 0;
+    bool off() => _disposed || (cancel?.isCompleted ?? false);
     Future<void> worker() async {
-      while (next < tags.length && !_disposed) {
+      while (next < tags.length && !off()) {
         final tag = tags[next++];
+        int? d;
         try {
-          out[tag] = await api.delay(tag, url: testUrl, timeout: happCandidateTimeout);
+          d = await api.delay(tag, url: testUrl, timeout: happCandidateTimeout, cancel: cancel?.future);
         } on HappClashUnavailable {
-          out[tag] = null;
+          d = null;
         }
-        _record(tag, out[tag]);
+        // a probe dropped by the call-off says nothing about the server
+        if (off()) return;
+        out[tag] = d;
+        _record(tag, d);
       }
     }
 
     await Future.wait([for (var i = 0; i < 6; i++) worker()]);
     return out;
+  }
+
+  /// Whether the core reports [tag] selected within [happSelectVerify].
+  Future<bool> _reported(String tag) async {
+    final until = DateTime.now().add(happSelectVerify);
+    var waited = Duration.zero;
+    while (!_disposed) {
+      if (_group?.selected == tag) return true;
+      if (waited >= happSelectVerify || DateTime.now().isAfter(until)) return false;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      waited += const Duration(milliseconds: 100);
+    }
+    return false;
   }
 
   /// Selects [tag], which [machine] already holds as current; [previous] was in use before.
@@ -1188,13 +1303,27 @@ class HappFailoverRuntime with InfraLogger {
     loggy.info('failover: selecting [$tag]${returning ? ' (back to the user\'s server)' : ''}');
     // straight to the core: never through changeProxy, which is the user's pick; the selector
     // closes the old connections itself (interrupt_exist_connections), so the traffic moves at once
-    var ok = false;
-    try {
-      ok = (await ref.read(proxyRepositoryProvider).selectProxy(group.tag, tag).run()).isRight();
-    } catch (e, st) {
-      loggy.warning('failover: selecting [$tag] failed', e, st);
+    final repo = ref.read(proxyRepositoryProvider);
+    Future<bool> once() async {
+      try {
+        return (await repo.selectProxy(group.tag, tag).run()).isRight();
+      } catch (e, st) {
+        loggy.warning('failover: selecting [$tag] failed', e, st);
+        return false;
+      }
     }
-    _log('select [$tag] → ${ok ? 'ok' : 'REFUSED by the core'}');
+
+    // build-114: the selection is checked to have taken (the core reports it), and asked once more
+    // when it did not — a lost call used to leave the dead server in use with the machine thinking
+    // it had moved
+    var ok = await once();
+    var applied = ok && await _reported(tag);
+    if (ok && !applied && !_disposed && epoch == _epoch) {
+      _log('select [$tag]: the core still reports [${_group?.selected}] — asking again');
+      ok = await once();
+      applied = ok && await _reported(tag);
+    }
+    _log('select [$tag] → ${!ok ? 'REFUSED by the core' : applied ? 'applied' : 'ok, not reported yet'}');
     if (ok || _disposed || epoch != _epoch || _ourSwitch != tag) return;
     // the core said no: the old server is still the one in use
     loggy.warning('failover: the core refused [$tag], [$previous] stays');
@@ -1239,8 +1368,83 @@ const happDirectTimeout = Duration(seconds: 5);
 /// the VPN answered, or — whatever the direct check said — other servers answer through the core.
 bool happDirectDecision({required bool directOk, required int serversAnswering}) => directOk || serversAnswering > 0;
 
-/// Candidates tried by switching to them when the core's API confirms none (build-112).
-const happTrialMax = 4;
+/// Candidates tried by switching to them when the core's API confirms none (build-112; build-114: 3).
+const happTrialMax = 3;
+
+/// Build-114: candidates probed at once in the race, and each probe's timeout.
+const happRaceBatch = 4;
+const happRaceTimeout = Duration(seconds: 3);
+
+/// Build-114: the whole race of a search, at most.
+const happPickBudget = Duration(seconds: 15);
+
+/// Build-114: a candidate the race confirmed is taken without a re-probe this long.
+const happPreconfirmedFor = Duration(seconds: 15);
+
+/// Build-114: how long the «server or internet?» decision may take at most.
+const happDecideMax = Duration(seconds: 10);
+
+/// Build-114: a trial's probe through the local port, at most.
+const happTrialProbeTimeout = Duration(milliseconds: 3500);
+
+/// Build-114: how long after the core reports another selection the runtime looks whether the
+/// user's server is to come back (a pick of theirs arrives just after the core's report).
+const happOffUserSettle = Duration(seconds: 2);
+
+/// Build-114: how long the core has to report a selection before it is asked again.
+const happSelectVerify = Duration(milliseconds: 1500);
+
+/// Build-114: the order candidates are tried in (pure, tested): in the Gemini mode the [gemini]
+/// ones first and the [blocked] ones never; then by [ms] (the newest answer, fastest first), the
+/// unmeasured after them, the [dead] by the list after those, and the [bad] (failed minutes ago)
+/// last — kept, so a stale mark never leaves nothing to try.
+List<String> happCandidateOrder({
+  required List<String> tags,
+  required Map<String, int?> ms,
+  Set<String> dead = const {},
+  Set<String> bad = const {},
+  Set<String> gemini = const {},
+  Set<String> blocked = const {},
+}) {
+  int rank(String t) {
+    if (bad.contains(t)) return 3;
+    if ((ms[t] ?? 0) > 0) return 0;
+    if (dead.contains(t)) return 2;
+    return 1;
+  }
+
+  final index = {for (var i = 0; i < tags.length; i++) tags[i]: i};
+  final list = [
+    for (final t in tags)
+      if (!blocked.contains(t)) t,
+  ];
+  list.sort((a, b) {
+    final g = (gemini.contains(a) ? 0 : 1).compareTo(gemini.contains(b) ? 0 : 1);
+    if (g != 0) return g;
+    final r = rank(a).compareTo(rank(b));
+    if (r != 0) return r;
+    if (rank(a) == 0) {
+      final m = ms[a]!.compareTo(ms[b]!);
+      if (m != 0) return m;
+    }
+    return index[a]!.compareTo(index[b]!);
+  });
+  return list;
+}
+
+/// Build-114: a group, never a failover candidate: lowest, balance, or a subscription's own
+/// selector / auto-select / load balancer (the core may not flag those as groups).
+bool happIsGroupItem(OutboundInfo p) {
+  if (p.isGroup || p.tag == lowestGroupTag || p.tag == balanceGroupTag) return true;
+  final t = p.typeWithoutStatus.trim().toLowerCase();
+  return const {'selector', 'urltest', 'url-test', 'loadbalance', 'load-balance', 'balancer', 'fallback'}.contains(t);
+}
+
+/// Build-114: the servers the failover may move to: real, visible servers other than [current].
+List<String> happFailoverPool(Iterable<OutboundInfo> items, {String? current}) => [
+  for (final p in items)
+    if (!happIsGroupItem(p) && p.isVisible && p.tag != current) p.tag,
+];
 
 /// Protocols a TCP connection to the address says nothing about.
 bool happIsUdpOnly(String type) {

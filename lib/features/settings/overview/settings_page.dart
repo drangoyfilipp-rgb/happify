@@ -161,6 +161,7 @@ class SettingsPage extends HookConsumerWidget {
           ),
           // Happify: asked for often enough to sit right here as well as in General
           const ShowBalancersTile(),
+          const LivePingSortTile(),
           // «Надёжность»: switching on failure, auto-connect, kill switch, bypass, diagnostics,
           // notifications. The server sort moved to each subscription's «Изменить»
           const HappReliabilitySection(),

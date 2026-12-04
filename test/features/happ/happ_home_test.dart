@@ -41,9 +41,9 @@ void main() {
     });
     final servers = happServersOf(config);
     expect(servers.map((s) => s.tag), ['🇸🇪 Stockholm', 'WS', 'Hy']);
-    expect(servers[0].subtitle, 'VLESS / TCP / REALITY | JSON');
-    expect(servers[1].subtitle, 'VLESS / WS / TLS | JSON');
-    expect(servers[2].subtitle, 'HYSTERIA / HYSTERIA / TLS | JSON');
+    expect(servers[0].subtitle, 'VLESS · TCP · Reality');
+    expect(servers[1].subtitle, 'VLESS · WS · TLS');
+    expect(servers[2].subtitle, 'Hysteria2');
     expect(servers[0].port, 443);
     expect(servers.map((s) => s.detail), ['Reality', 'WS', 'TLS']);
   });

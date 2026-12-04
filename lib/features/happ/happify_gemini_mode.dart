@@ -498,7 +498,10 @@ Future<String?> _switchToBest(
   bool fromDead = false,
 }) async {
   bool connected() => ref.read(serviceRunningProvider) && ref.read(activeProfileProvider).valueOrNull?.id == profileId;
-  bool live() => connected() && (epoch?.call() ?? true);
+  // build-114: a server the user picks by hand meanwhile ends the search where it is — theirs stays
+  final pickAtStart = ref.read(happUserPickProvider);
+  bool userPicked() => !identical(ref.read(happUserPickProvider), pickAtStart);
+  bool live() => connected() && (epoch?.call() ?? true) && !userPicked();
   final group = ref.read(proxiesOverviewNotifierProvider).valueOrNull;
   if (group == null) return null;
   final options = ref.read(ConfigOptions.singboxConfigOptions);
@@ -523,7 +526,12 @@ Future<String?> _switchToBest(
   // called off after a candidate was selected to be checked (build-111: the mode turned off): the
   // server that was in use comes back, nothing is kept
   Future<String?> calledOff() async {
-    if (tried != null && from != null && connected()) {
+    // build-114: called off by the user's own pick ([epoch] false) — their server stays; the one in
+    // use before is put back only when the mode itself was turned off and the core still has the
+    // candidate under check (it used to select [from] back over the user's fresh pick)
+    final byUser = !(epoch?.call() ?? true) || userPicked();
+    final stillTrial = ref.read(proxiesOverviewNotifierProvider).valueOrNull?.selected == tried;
+    if (!byUser && stillTrial && tried != null && from != null && connected()) {
       await happWithDeadline<bool>(
         () async => (await repo.selectProxy(group.tag, from).run()).isRight(),
         deadline: happSelectDeadline,
@@ -580,6 +588,8 @@ Future<String?> _switchToBest(
       );
     }
   }
+  // the user picked a server (or the mode went off) while the last candidate was checked: theirs stays
+  if (!live()) return calledOff();
   HappCheckLog.add('gemini', 'switch to best → ${kept ?? 'nothing kept'}');
   final isRu = ref.read(localePreferencesProvider).languageCode == 'ru';
   final prefs = ref.read(sharedPreferencesProvider).valueOrNull;

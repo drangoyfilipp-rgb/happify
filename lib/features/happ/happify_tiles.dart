@@ -127,6 +127,29 @@ class ShowBalancersTile extends ConsumerWidget {
   }
 }
 
+/// Build-114 «Сортировать по пингу»: the rows move by ping while a ping test runs (default on).
+class LivePingSortTile extends ConsumerWidget {
+  const LivePingSortTile({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return SwitchListTile.adaptive(
+      key: const ValueKey('happify_live_ping_sort_tile'),
+      secondary: const Icon(Icons.sort_rounded),
+      title: Text(hr(context, 'Сортировать по пингу', 'Sort by ping')),
+      subtitle: Text(
+        hr(
+          context,
+          'Во время проверки пинга серверы плавно встают по скорости: быстрые сверху, без ответа внизу. Выкл. — порядок из «Сортировки серверов» подписки',
+          'While the ping test runs the servers move by speed: fastest up, no answer at the bottom. Off — the subscription\'s own sorting',
+        ),
+      ),
+      value: ref.watch(HappifyPrefs.livePingSort),
+      onChanged: ref.read(HappifyPrefs.livePingSort.notifier).update,
+    );
+  }
+}
+
 /// The everyday Happify options: autoconnect, clipboard, always-on VPN, device id.
 class HappifyGeneralTiles extends ConsumerWidget {
   const HappifyGeneralTiles({super.key});
@@ -137,6 +160,7 @@ class HappifyGeneralTiles extends ConsumerWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         const ShowBalancersTile(),
+        const LivePingSortTile(),
         SwitchListTile.adaptive(
           secondary: const Icon(Icons.power_settings_new_rounded),
           title: Text(hr(context, 'Подключаться при запуске', 'Connect on app start')),
