@@ -1,7 +1,8 @@
 name: Android APK
 on:
   push:
-    branches: [main]
+    # dev/**: a check build (analyze, tests, the APK compiled) without a release
+    branches: [main, 'dev/**']
   workflow_dispatch:
 
 permissions:
@@ -79,9 +80,12 @@ jobs:
       # «Что нового» in Russian from the commits since the previous build-* tag (their «Что нового:»
       # blocks); the app shows it before the download and once after the update
       - name: Release notes
+        if: github.ref == 'refs/heads/main'
         run: python3 .github/scripts/happify_release_notes.py release_notes.md && cat release_notes.md
 
+      # only main publishes: a dev/** push stops after the APK is built
       - name: Release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           body_path: release_notes.md

@@ -393,6 +393,13 @@ class HappGeminiWatchdog with InfraLogger {
       _schedule(watch.interval);
       return;
     }
+    // build-114: screen off — nobody opens Gemini now; no page fetch (~150 KB) every 7 minutes in a
+    // pocket. The screen coming on checks at once when the last check is older than the interval.
+    if (!entering && !await HappPlatform.isScreenOn()) {
+      _schedule(watch.interval);
+      return;
+    }
+    if (!_stillHere) return;
     // just checked (the mode's own check on entering, a swipe): nothing new to learn yet
     final fresh = happGeminiWithin(ref.read(happGeminiCache), profileId, group.selected, DateTime.now(), const Duration(minutes: 3));
     if (!entering && fresh != null && fresh.verdict == HappGeminiVerdict.ok) {
