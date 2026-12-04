@@ -174,6 +174,33 @@ List<String> happLivePingOrder(List<HappSortItem> items, Set<String> pinned) {
   return [for (final s in sorted) s.tag];
 }
 
+/// Build-117: the Gemini order, live like [happLivePingOrder]: pinned ones first (by the same rule
+/// among them); then Gemini OK (by ping), Gemini reachable but region unchecked, unknown / untested,
+/// Gemini blocked, and last the ones that gave no answer. [gemini] holds the class of each server
+/// ([happGeminiSortRank]: 0 OK, 1 reachable, 2 unknown, 3 blocked, 4 no answer); a server without
+/// one is untested (2), or «no answer» (4) when its ping failed. Within a class: the ping, the
+/// untested, the failed, then the subscription's order.
+List<String> happLiveGeminiOrder(List<HappSortItem> items, Map<String, int> gemini, Set<String> pinned) {
+  int cls(HappSortItem i) => gemini[i.tag] ?? ((i.ping ?? 0) < 0 ? 4 : 2);
+  int pingRank(int? ping) => ping == null ? 1 : (ping > 0 ? 0 : 2);
+  final sorted = [...items]
+    ..sort((a, b) {
+      final pa = pinned.contains(a.tag);
+      final pb = pinned.contains(b.tag);
+      if (pa != pb) return pa ? -1 : 1;
+      final c = cls(a).compareTo(cls(b));
+      if (c != 0) return c;
+      final r = pingRank(a.ping).compareTo(pingRank(b.ping));
+      if (r != 0) return r;
+      if (pingRank(a.ping) == 0) {
+        final m = a.ping!.compareTo(b.ping!);
+        if (m != 0) return m;
+      }
+      return a.index.compareTo(b.index);
+    });
+  return [for (final s in sorted) s.tag];
+}
+
 /// Build-114: how often the rows may move while results come in (they move together, not per result).
 const happLiveSortEvery = Duration(milliseconds: 300);
 

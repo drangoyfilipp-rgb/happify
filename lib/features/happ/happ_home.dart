@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:circle_flags/circle_flags.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hiddify/core/localization/translations.dart';
@@ -23,6 +24,7 @@ import 'package:hiddify/features/happ/happify_profile_editor.dart';
 import 'package:hiddify/features/happ/happ_server_health.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
+import 'package:hiddify/features/happ/happify_gemini_phone.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
 import 'package:hiddify/features/happ/happify_swipe_row.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
@@ -688,10 +690,39 @@ OutboundGroup? happLiveOrLast({required OutboundGroup? live, required OutboundGr
 /// Build-114 «Сортировать по пингу»: whether the rows take the new order now — the first time
 /// (or the rule changed), every [happLiveSortEvery] while a ping test runs, and once when it ends.
 /// Otherwise the order stays: a tap, a probe or the failover never moves a row.
-bool happLiveSortDue({required bool sameKey, required bool testing, required bool wasTesting, required DateTime? lastAt, required DateTime now}) {
+///
+/// Build-117: also when the order the results give [changed] from the one shown — automatic pings
+/// (on connect, the core's periodic test, the failover's probes) and Gemini checks move the rows
+/// the same way, at most every [happLiveSortEvery]; except within [happTapHold] of a tap on a row
+/// ([held]), so a server picked by hand does not slide away under the finger when its probe lands.
+bool happLiveSortDue({
+  required bool sameKey,
+  required bool testing,
+  required bool wasTesting,
+  required DateTime? lastAt,
+  required DateTime now,
+  bool changed = false,
+  bool held = false,
+}) {
   if (!sameKey || lastAt == null) return true;
   if (testing) return now.difference(lastAt) >= happLiveSortEvery;
-  return wasTesting;
+  if (wasTesting) return true;
+  if (changed && !held) return now.difference(lastAt) >= happLiveSortEvery;
+  return false;
+}
+
+/// Build-117: how long after a tap on a row the rows hold still (outside a running test).
+const happTapHold = Duration(seconds: 4);
+
+/// Build-117: when the next move may come: [happLiveSortEvery] after the last one, and not before
+/// the hold of a tap ends.
+Duration happLiveSortWait({required DateTime now, required DateTime? lastAt, required DateTime? tapAt, required bool testing}) {
+  var wait = happLiveSortEvery - now.difference(lastAt ?? now);
+  if (!testing && tapAt != null) {
+    final hold = happTapHold - now.difference(tapAt);
+    if (hold > wait) wait = hold;
+  }
+  return wait.isNegative ? Duration.zero : wait;
 }
 
 /// The row's details by the core's tag: exactly, else by the name without the core's suffix and
@@ -1603,6 +1634,9 @@ class HappServerList extends HookConsumerWidget {
     final liveSortWasTesting = useRef(false);
     final liveSortTimer = useRef<Timer?>(null);
     final liveSortTick = useState(0);
+    // build-117: when a row was last tapped (the rows hold still for happTapHold after it)
+    final liveSortTapAt = useRef<DateTime?>(null);
+    final geminiModeOn = ref.watch(HappifyPrefs.geminiMode);
     useEffect(() => () => liveSortTimer.value?.cancel(), const []);
     final picked = useState<String?>(null);
     // the row the user just tapped: a small spinner on it until the core has switched
@@ -1687,6 +1721,7 @@ class HappServerList extends HookConsumerWidget {
     /// replaces it; the spinner always clears (≤8 s), whatever the core does.
     Future<void> switchLive(String group, String tag) async {
       final ticket = taps.value.begin();
+      liveSortTapAt.value = DateTime.now();
       switching.value = tag;
       var confirmed = false;
       try {
@@ -1825,11 +1860,15 @@ class HappServerList extends HookConsumerWidget {
           if (gem(i.tag) case final r?)
             i.tag: happGeminiRank(r.verdict),
       };
-      // «Лучшие для Gemini» sorted this card, while its results are fresh
-      final useGemini = geminiSorted && byGemini.isNotEmpty;
-      final byPing = livePingSort && !useGemini;
+      // build-117: the Gemini order whenever the Gemini mode is on or a Gemini check runs on this
+      // card (live, like the ping test), and after «Лучшие для Gemini» while its results are fresh
+      final useGemini = geminiModeOn || geminiTesting.isNotEmpty || (geminiSorted && byGemini.isNotEmpty);
+      final byPing = livePingSort || useGemini;
       final fresh = useGemini
-          ? happSortServersGemini(items, byGemini, pins)
+          ? happLiveGeminiOrder(items, {
+              for (final i in items)
+                if (gem(i.tag) case final r?) i.tag: happGeminiSortRank(r.verdict),
+            }, pins)
           : byPing
           ? happLivePingOrder(items, pins)
           : happSortServers(items, sortRule, pins);
@@ -1852,20 +1891,29 @@ class HappServerList extends HookConsumerWidget {
       if (byPing) {
         // build-114 «Сортировать по пингу»: the rows move together every ~300 ms while a ping test
         // brings results, and once when it ends; a tap, a probe or the failover never moves a row
-        final testingNow = pending != null;
+        // build-117: a Gemini check moves the rows like a ping test; so do automatic pings
+        final testingNow = pending != null || geminiTesting.isNotEmpty;
         final now = DateTime.now();
+        final changed = last != null && !listEquals(last.tags, fresh);
+        final tapAt = liveSortTapAt.value;
+        final held = tapAt != null && now.difference(tapAt) < happTapHold;
         final due = happLiveSortDue(
           sameKey: last != null && last.key == key,
           testing: testingNow,
           wasTesting: liveSortWasTesting.value,
           lastAt: liveSortAt.value,
           now: now,
+          changed: changed,
+          held: held,
         );
         liveSortWasTesting.value = testingNow;
         if (!due && last != null) {
-          if (testingNow && !(liveSortTimer.value?.isActive ?? false)) {
-            final wait = happLiveSortEvery - now.difference(liveSortAt.value ?? now);
-            liveSortTimer.value = Timer(wait.isNegative ? Duration.zero : wait, () {
+          // one timer brings the next move; none while the app is in the background (screen off)
+          final resumed = WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused &&
+              WidgetsBinding.instance.lifecycleState != AppLifecycleState.hidden;
+          if ((testingNow || changed) && resumed && !(liveSortTimer.value?.isActive ?? false)) {
+            final wait = happLiveSortWait(now: now, lastAt: liveSortAt.value, tapAt: tapAt, testing: testingNow);
+            liveSortTimer.value = Timer(wait, () {
               if (isMounted()) liveSortTick.value++;
             });
           }
@@ -2043,6 +2091,7 @@ class HappServerList extends HookConsumerWidget {
     final pins = pinnedSet(ref.read(HappifyPrefs.pinnedServers));
     final isPinned = pins.contains(tag);
     final isGroup = (proxy?.isGroup ?? false) || tag == lowestGroupTag || tag == balanceGroupTag;
+    final manual = happGeminiManuallyBlocked(happGeminiKey(profile.id, tag), DateTime.now());
     final action = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -2069,6 +2118,20 @@ class HappServerList extends HookConsumerWidget {
                 title: Text(hr(context, 'Подробнее', 'Details')),
                 onTap: () => Navigator.of(context).pop('info'),
               ),
+            // build-117: the Gemini app refused through this server although the check said OK
+            if (!isGroup)
+              ListTile(
+                leading: const Icon(Icons.block_rounded),
+                title: Text(
+                  manual
+                      ? hr(context, 'Снять отметку «Gemini не работает»', 'Remove the «Gemini does not work» mark')
+                      : hr(context, 'Gemini не работает здесь', 'Gemini does not work here'),
+                ),
+                subtitle: manual
+                    ? null
+                    : Text(hr(context, 'Пропускать сервер в режиме Gemini 6 часов', 'Skip the server in the Gemini mode for 6 hours')),
+                onTap: () => Navigator.of(context).pop('gemini-mark'),
+              ),
           ],
         ),
       ),
@@ -2081,6 +2144,15 @@ class HappServerList extends HookConsumerWidget {
         await ref.read(HappifyPrefs.pinnedServers.notifier).update(pins.join('\n'));
       case 'info' when proxy != null:
         await ref.read(dialogNotifierProvider.notifier).showProxyInfo(outboundInfo: proxy);
+      case 'gemini-mark' when context.mounted:
+        final app = ProviderScope.containerOf(context, listen: false);
+        if (manual) {
+          await happGeminiUnmark(app, profile.id, tag);
+        } else if (proxy != null && (proxy.tag == ref.read(proxiesOverviewNotifierProvider).valueOrNull?.selected)) {
+          await happGeminiNotWorkingHere(context, app);
+        } else {
+          await happGeminiMarkBlocked(app, profile.id, tag);
+        }
     }
   }
 }
@@ -2378,8 +2450,8 @@ class HappGeminiBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final (ru, en) = switch (verdict) {
       HappGeminiVerdict.ok => (
-        'Gemini доступен для этого сервера${country == null ? '' : ' (Google видит: $country)'} — без учёта региона аккаунта',
-        'Gemini is available for this server${country == null ? '' : ' (Google sees: $country)'} — the account region not included',
+        'Gemini: вероятно, работает (веб-проверка без входа)${country == null ? '' : ', Google видит: $country'}. Приложение со входом в аккаунт может решить иначе',
+        'Gemini: probably works (signed-out web check)${country == null ? '' : ', Google sees: $country'}. The signed-in app may decide otherwise',
       ),
       HappGeminiVerdict.unknown => (
         'Google ответил, но не сказал, доступен ли Gemini — не считаю рабочим',

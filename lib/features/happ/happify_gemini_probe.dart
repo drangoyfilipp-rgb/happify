@@ -23,7 +23,7 @@ import 'dart:io';
 
 /// What Google's page says: [available] the flag (null: not found), [country] Google's own country
 /// of the address (ISO alpha-2 when known, else alpha-3; null: not found).
-typedef HappGeminiPage = ({bool? available, String? country});
+typedef HappGeminiPage = ({bool? available, String? country, bool agree});
 
 final _flagRe = RegExp(r'45631641(?:\\*")?\s*(?::|,\s*null\s*,)\s*(true|false)');
 // WIZ_global_data: "vXmutd":"%.@.\"IE\",\"ZZ\",...
@@ -31,21 +31,19 @@ final _countryWizRe = RegExp(r'"vXmutd"\s*:\s*"%\.@\.\\*"([A-Z]{2})\\*"');
 // the Google bar's config (what RegionRestrictionCheck reads): ...,2,1,200,"IRL",...
 final _countryBarRe = RegExp(r',2,1,200,"([A-Z]{3})"');
 
-/// Alpha-3 → alpha-2 for the countries a Gemini check meets most (the rest shown as alpha-3).
-const _alpha3 = {
-  'RUS': 'RU', 'BLR': 'BY', 'CHN': 'CN', 'HKG': 'HK', 'MAC': 'MO', 'IRN': 'IR', 'PRK': 'KP',
-  'SYR': 'SY', 'CUB': 'CU', 'UKR': 'UA', 'KAZ': 'KZ', 'TUR': 'TR', 'DEU': 'DE', 'NLD': 'NL',
-  'FIN': 'FI', 'SWE': 'SE', 'POL': 'PL', 'FRA': 'FR', 'GBR': 'GB', 'IRL': 'IE', 'USA': 'US',
-  'CAN': 'CA', 'LVA': 'LV', 'LTU': 'LT', 'EST': 'EE', 'GEO': 'GE', 'ARM': 'AM', 'AZE': 'AZ',
-  'UZB': 'UZ', 'KGZ': 'KG', 'SRB': 'RS', 'BGR': 'BG', 'ROU': 'RO', 'MDA': 'MD', 'CZE': 'CZ',
-  'AUT': 'AT', 'CHE': 'CH', 'ITA': 'IT', 'ESP': 'ES', 'PRT': 'PT', 'JPN': 'JP', 'SGP': 'SG',
-  'ARE': 'AE', 'ISR': 'IL', 'IND': 'IN', 'KOR': 'KR', 'HUN': 'HU', 'NOR': 'NO', 'DNK': 'DK',
-  'BEL': 'BE', 'LUX': 'LU', 'GRC': 'GR', 'CYP': 'CY', 'AUS': 'AU', 'BRA': 'BR', 'MNG': 'MN',
-};
+/// Alpha-3 → alpha-2 (ISO 3166-1, every country): Google's bar names the country in alpha-3.
+const _alpha3 = {'ABW': 'AW', 'AFG': 'AF', 'AGO': 'AO', 'AIA': 'AI', 'ALA': 'AX', 'ALB': 'AL', 'AND': 'AD', 'ARE': 'AE', 'ARG': 'AR', 'ARM': 'AM', 'ASM': 'AS', 'ATA': 'AQ', 'ATF': 'TF', 'ATG': 'AG', 'AUS': 'AU', 'AUT': 'AT', 'AZE': 'AZ', 'BDI': 'BI', 'BEL': 'BE', 'BEN': 'BJ', 'BES': 'BQ', 'BFA': 'BF', 'BGD': 'BD', 'BGR': 'BG', 'BHR': 'BH', 'BHS': 'BS', 'BIH': 'BA', 'BLM': 'BL', 'BLR': 'BY', 'BLZ': 'BZ', 'BMU': 'BM', 'BOL': 'BO', 'BRA': 'BR', 'BRB': 'BB', 'BRN': 'BN', 'BTN': 'BT', 'BVT': 'BV', 'BWA': 'BW', 'CAF': 'CF', 'CAN': 'CA', 'CCK': 'CC', 'CHE': 'CH', 'CHL': 'CL', 'CHN': 'CN', 'CIV': 'CI', 'CMR': 'CM', 'COD': 'CD', 'COG': 'CG', 'COK': 'CK', 'COL': 'CO', 'COM': 'KM', 'CPV': 'CV', 'CRI': 'CR', 'CUB': 'CU', 'CUW': 'CW', 'CXR': 'CX', 'CYM': 'KY', 'CYP': 'CY', 'CZE': 'CZ', 'DEU': 'DE', 'DJI': 'DJ', 'DMA': 'DM', 'DNK': 'DK', 'DOM': 'DO', 'DZA': 'DZ', 'ECU': 'EC', 'EGY': 'EG', 'ERI': 'ER', 'ESH': 'EH', 'ESP': 'ES', 'EST': 'EE', 'ETH': 'ET', 'FIN': 'FI', 'FJI': 'FJ', 'FLK': 'FK', 'FRA': 'FR', 'FRO': 'FO', 'FSM': 'FM', 'GAB': 'GA', 'GBR': 'GB', 'GEO': 'GE', 'GGY': 'GG', 'GHA': 'GH', 'GIB': 'GI', 'GIN': 'GN', 'GLP': 'GP', 'GMB': 'GM', 'GNB': 'GW', 'GNQ': 'GQ', 'GRC': 'GR', 'GRD': 'GD', 'GRL': 'GL', 'GTM': 'GT', 'GUF': 'GF', 'GUM': 'GU', 'GUY': 'GY', 'HKG': 'HK', 'HMD': 'HM', 'HND': 'HN', 'HRV': 'HR', 'HTI': 'HT', 'HUN': 'HU', 'IDN': 'ID', 'IMN': 'IM', 'IND': 'IN', 'IOT': 'IO', 'IRL': 'IE', 'IRN': 'IR', 'IRQ': 'IQ', 'ISL': 'IS', 'ISR': 'IL', 'ITA': 'IT', 'JAM': 'JM', 'JEY': 'JE', 'JOR': 'JO', 'JPN': 'JP', 'KAZ': 'KZ', 'KEN': 'KE', 'KGZ': 'KG', 'KHM': 'KH', 'KIR': 'KI', 'KNA': 'KN', 'KOR': 'KR', 'KWT': 'KW', 'LAO': 'LA', 'LBN': 'LB', 'LBR': 'LR', 'LBY': 'LY', 'LCA': 'LC', 'LIE': 'LI', 'LKA': 'LK', 'LSO': 'LS', 'LTU': 'LT', 'LUX': 'LU', 'LVA': 'LV', 'MAC': 'MO', 'MAF': 'MF', 'MAR': 'MA', 'MCO': 'MC', 'MDA': 'MD', 'MDG': 'MG', 'MDV': 'MV', 'MEX': 'MX', 'MHL': 'MH', 'MKD': 'MK', 'MLI': 'ML', 'MLT': 'MT', 'MMR': 'MM', 'MNE': 'ME', 'MNG': 'MN', 'MNP': 'MP', 'MOZ': 'MZ', 'MRT': 'MR', 'MSR': 'MS', 'MTQ': 'MQ', 'MUS': 'MU', 'MWI': 'MW', 'MYS': 'MY', 'MYT': 'YT', 'NAM': 'NA', 'NCL': 'NC', 'NER': 'NE', 'NFK': 'NF', 'NGA': 'NG', 'NIC': 'NI', 'NIU': 'NU', 'NLD': 'NL', 'NOR': 'NO', 'NPL': 'NP', 'NRU': 'NR', 'NZL': 'NZ', 'OMN': 'OM', 'PAK': 'PK', 'PAN': 'PA', 'PCN': 'PN', 'PER': 'PE', 'PHL': 'PH', 'PLW': 'PW', 'PNG': 'PG', 'POL': 'PL', 'PRI': 'PR', 'PRK': 'KP', 'PRT': 'PT', 'PRY': 'PY', 'PSE': 'PS', 'PYF': 'PF', 'QAT': 'QA', 'REU': 'RE', 'ROU': 'RO', 'RUS': 'RU', 'RWA': 'RW', 'SAU': 'SA', 'SDN': 'SD', 'SEN': 'SN', 'SGP': 'SG', 'SGS': 'GS', 'SHN': 'SH', 'SJM': 'SJ', 'SLB': 'SB', 'SLE': 'SL', 'SLV': 'SV', 'SMR': 'SM', 'SOM': 'SO', 'SPM': 'PM', 'SRB': 'RS', 'SSD': 'SS', 'STP': 'ST', 'SUR': 'SR', 'SVK': 'SK', 'SVN': 'SI', 'SWE': 'SE', 'SWZ': 'SZ', 'SXM': 'SX', 'SYC': 'SC', 'SYR': 'SY', 'TCA': 'TC', 'TCD': 'TD', 'TGO': 'TG', 'THA': 'TH', 'TJK': 'TJ', 'TKL': 'TK', 'TKM': 'TM', 'TLS': 'TL', 'TON': 'TO', 'TTO': 'TT', 'TUN': 'TN', 'TUR': 'TR', 'TUV': 'TV', 'TWN': 'TW', 'TZA': 'TZ', 'UGA': 'UG', 'UKR': 'UA', 'UMI': 'UM', 'URY': 'UY', 'USA': 'US', 'UZB': 'UZ', 'VAT': 'VA', 'VCT': 'VC', 'VEN': 'VE', 'VGB': 'VG', 'VIR': 'VI', 'VNM': 'VN', 'VUT': 'VU', 'WLF': 'WF', 'WSM': 'WS', 'YEM': 'YE', 'ZAF': 'ZA', 'ZMB': 'ZM', 'ZWE': 'ZW'};
 
 /// Where Gemini is not served (Google's own list leaves these out): Google placing the server here
 /// is a block whatever the page's flag says.
 const happGeminiUnsupportedCountries = {'RU', 'BY', 'CN', 'HK', 'MO', 'IR', 'KP', 'SY', 'CU'};
+
+/// Build-117: where the Gemini APP (Android) is served — Google's «Gemini mobile app availability»
+/// (support.google.com/gemini/answer/14579026, Play list + «through Google Assistant» list, read
+/// 2026-12-04). The web app is served in more countries (230+) than the app (150+): a server Google
+/// places outside this list opens Gemini in the browser and gives the app «недоступен в вашем
+/// регионе (1060)».
+const happGeminiAppCountries = {'AD', 'AE', 'AG', 'AI', 'AL', 'AM', 'AO', 'AQ', 'AR', 'AS', 'AT', 'AU', 'AW', 'AX', 'AZ', 'BA', 'BB', 'BD', 'BE', 'BF', 'BG', 'BH', 'BI', 'BJ', 'BL', 'BM', 'BN', 'BO', 'BQ', 'BR', 'BS', 'BT', 'BW', 'BZ', 'CA', 'CC', 'CD', 'CF', 'CG', 'CH', 'CI', 'CK', 'CL', 'CM', 'CO', 'CR', 'CV', 'CW', 'CX', 'CY', 'CZ', 'DE', 'DJ', 'DK', 'DM', 'DO', 'DZ', 'EC', 'EE', 'EG', 'EH', 'ER', 'ES', 'ET', 'FI', 'FJ', 'FK', 'FM', 'FO', 'FR', 'GA', 'GB', 'GD', 'GE', 'GF', 'GG', 'GH', 'GI', 'GL', 'GM', 'GN', 'GP', 'GQ', 'GR', 'GT', 'GU', 'GW', 'GY', 'HK', 'HM', 'HN', 'HR', 'HT', 'HU', 'ID', 'IE', 'IL', 'IM', 'IN', 'IO', 'IQ', 'IS', 'IT', 'JE', 'JM', 'JO', 'JP', 'KE', 'KG', 'KH', 'KI', 'KM', 'KN', 'KR', 'KW', 'KY', 'KZ', 'LA', 'LB', 'LC', 'LI', 'LK', 'LR', 'LS', 'LT', 'LU', 'LV', 'LY', 'MA', 'MC', 'MD', 'ME', 'MF', 'MG', 'MH', 'MK', 'ML', 'MM', 'MN', 'MO', 'MP', 'MQ', 'MR', 'MS', 'MT', 'MU', 'MV', 'MW', 'MX', 'MY', 'MZ', 'NA', 'NC', 'NE', 'NF', 'NG', 'NI', 'NL', 'NO', 'NP', 'NR', 'NU', 'NZ', 'OM', 'PA', 'PE', 'PF', 'PG', 'PH', 'PK', 'PL', 'PM', 'PN', 'PR', 'PS', 'PT', 'PW', 'PY', 'QA', 'RE', 'RO', 'RS', 'RW', 'SA', 'SB', 'SC', 'SD', 'SE', 'SG', 'SI', 'SJ', 'SK', 'SL', 'SM', 'SN', 'SO', 'SR', 'SS', 'ST', 'SV', 'SZ', 'TC', 'TD', 'TF', 'TG', 'TH', 'TJ', 'TK', 'TL', 'TM', 'TN', 'TO', 'TR', 'TT', 'TV', 'TW', 'TZ', 'UA', 'UG', 'UM', 'US', 'UY', 'UZ', 'VA', 'VC', 'VE', 'VG', 'VI', 'VN', 'VU', 'WF', 'WS', 'XK', 'YE', 'YT', 'ZA', 'ZM', 'ZW'};
 
 String _norm(String code) => code.length == 3 ? (_alpha3[code] ?? code) : code;
 
@@ -58,7 +56,11 @@ HappGeminiPage happGeminiParsePage(String body) {
   // two readings: an unsupported one wins (it is what blocks), else the alpha-2 one
   final codes = [if (wiz != null) _norm(wiz), if (bar != null) _norm(bar)];
   final country = codes.firstWhere(happGeminiUnsupportedCountries.contains, orElse: () => codes.firstOrNull ?? '');
-  return (available: flag == null ? null : flag == 'true', country: country.isEmpty ? null : country);
+  return (
+    available: flag == null ? null : flag == 'true',
+    country: country.isEmpty ? null : country,
+    agree: codes.toSet().length <= 1,
+  );
 }
 
 /// Whether [happGeminiParsePage] has all it needs (the flag and a country): reading can stop.
@@ -124,7 +126,16 @@ const happGeminiBlockedRedirects = ['/sorry/', 'gemini.google.com/faq', 'support
     return (verdict: HappGeminiExact.blocked, country: c, why: 'Google places the server in $c');
   }
   if (page.available == false) return (verdict: HappGeminiExact.blocked, country: c, why: 'flag 45631641 false');
-  if (page.available == true) return (verdict: HappGeminiExact.ok, country: c, why: 'flag 45631641 true');
+  if (page.available == true) {
+    // build-117: OK only when every signal agrees — the flag, one country in both readings, and
+    // that country one where the Android app is served too; anything else is «unknown», not OK
+    if (!page.agree) return (verdict: HappGeminiExact.unknown, country: c, why: 'flag true, but Google names two countries');
+    if (c == null) return (verdict: HappGeminiExact.unknown, country: c, why: 'flag true, no country in the page');
+    if (!happGeminiAppCountries.contains(c)) {
+      return (verdict: HappGeminiExact.unknown, country: c, why: 'flag true (web), but the Gemini app is not served in $c');
+    }
+    return (verdict: HappGeminiExact.ok, country: c, why: 'flag 45631641 true, $c (web and app list)');
+  }
   if (status == 403) return (verdict: HappGeminiExact.blocked, country: c, why: 'HTTP 403');
   if (status == 429 || status >= 500) return (verdict: HappGeminiExact.noAnswer, country: c, why: 'HTTP $status');
   return (verdict: HappGeminiExact.unknown, country: c, why: 'HTTP $status, no flag in ${body.length} chars');

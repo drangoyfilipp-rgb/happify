@@ -64,6 +64,14 @@ abstract final class HappPlatform {
     );
   }
 
+  /// Build-117: how the tunnel routes Google's apps, their location access, IPv6 and Private DNS
+  /// under the tunnel (HappifyChannel.routingReport). Null off Android.
+  static Future<Map<String, Object?>?> routingReport() async {
+    final r = await _call<Map<Object?, Object?>>('routing_report');
+    if (r == null) return null;
+    return {for (final e in r.entries) '${e.key}': e.value};
+  }
+
   /// Whether the screen is on now (true off Android).
   static Future<bool> isScreenOn() async => await _call<bool>('screen_on') ?? true;
 

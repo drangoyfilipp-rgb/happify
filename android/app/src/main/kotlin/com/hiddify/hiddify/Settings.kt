@@ -158,6 +158,10 @@ object Settings {
         get() = (preferences.getString("flutter.happify_bypass_apps", "") ?: "")
             .split('\n').map { it.trim() }.filter { it.isNotEmpty() }
 
+    /** Happify: the Gemini mode («Обычный | Gemini», flutter.happify_gmode). */
+    val happifyGeminiMode: Boolean
+        get() = runCatching { preferences.getBoolean("flutter.happify_gmode", false) }.getOrDefault(false)
+
     var startCoreAfterStartingService: Boolean
         get() = preferences.getBoolean(SettingsKey.START_CORE_ON_STARTING_SERVICE, false)
         set(value) = preferences.edit().putBoolean(SettingsKey.START_CORE_ON_STARTING_SERVICE, value).apply()

@@ -28,6 +28,7 @@ import 'package:hiddify/hiddifycore/grpc_stream_cancel.dart';
 import 'package:hiddify/hiddifycore/hiddify_core_service_provider.dart';
 import 'package:hiddify/singbox/model/singbox_config_option.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 // «Лучшие для Gemini»: every server of a subscription tested THROUGH that server for Gemini — the
 // web app and the Android app's API, both at once — and for its ping. Google decides by the address
@@ -246,6 +247,16 @@ int happGeminiRank(HappGeminiVerdict v) => switch (v) {
   HappGeminiVerdict.blocked => 4,
 };
 
+/// Build-117: the class of a verdict in the list's Gemini order (see happLiveGeminiOrder): OK,
+/// reachable, unknown, blocked, no answer — a server that does not answer at all goes last.
+int happGeminiSortRank(HappGeminiVerdict v) => switch (v) {
+  HappGeminiVerdict.ok => 0,
+  HappGeminiVerdict.reachable => 1,
+  HappGeminiVerdict.unknown => 2,
+  HappGeminiVerdict.blocked => 3,
+  HappGeminiVerdict.noAnswer => 4,
+};
+
 /// The best server of [cache] for Gemini in [profileId], among [tags]: a fully checked one first,
 /// then a reachable one; the lowest ping within each. Null when none works.
 String? happGeminiBest(
@@ -284,10 +295,94 @@ String happGeminiKey(String profileId, String tag) => '$profileId|${clipHash(tag
 
 /// [cache]'s result for [tag] of [profileId], while it is fresh.
 HappGeminiResult? happGeminiOf(Map<String, HappGeminiResult> cache, String profileId, String tag, DateTime now) {
-  final r = cache[happGeminiKey(profileId, tag)];
+  final key = happGeminiKey(profileId, tag);
+  final r = cache[key];
+  // build-117: «Gemini не работает здесь» outweighs any check while it lasts
+  if (happGeminiManuallyBlocked(key, now)) return (verdict: HappGeminiVerdict.blocked, ping: r?.ping ?? 0, at: now);
   if (r == null || now.difference(r.at) > HappGeminiConfig.cacheFor) return null;
   return r;
 }
+
+/// Build-117 «Gemini не работает здесь»: the servers the user marked by hand (the Gemini app said
+/// «недоступен в вашем регионе» there while the check said OK), [happGeminiKey] → until when.
+/// Not «happify_gemini_…»: happRemoveObsoletePrefs drops those at start.
+const happGeminiManualPrefKey = 'happify_gem_manual';
+
+/// How long a hand mark holds.
+const happGeminiManualFor = Duration(hours: 6);
+
+/// The marks in force (loaded with [happGeminiCache]; kept in [happGeminiManualPrefKey]).
+final Map<String, DateTime> happGeminiManualMarks = {};
+
+bool happGeminiManuallyBlocked(String key, DateTime now) {
+  final until = happGeminiManualMarks[key];
+  return until != null && now.isBefore(until);
+}
+
+/// The marks as kept: key → ms since epoch of the end; ended ones left out.
+String happGeminiManualEncode(Map<String, DateTime> marks, DateTime now) => jsonEncode({
+  for (final e in marks.entries)
+    if (now.isBefore(e.value)) e.key: e.value.millisecondsSinceEpoch,
+});
+
+Map<String, DateTime> happGeminiManualDecode(String? raw, DateTime now) {
+  if (raw == null || raw.isEmpty) return {};
+  try {
+    final json = jsonDecode(raw);
+    if (json is! Map) return {};
+    return {
+      for (final e in json.entries)
+        if (e.key is String && e.value is int)
+          if (DateTime.fromMillisecondsSinceEpoch(e.value as int) case final until
+              when now.isBefore(until) && until.difference(now) <= happGeminiManualFor + const Duration(minutes: 5))
+            e.key as String: until,
+    };
+  } catch (_) {
+    return {};
+  }
+}
+
+Future<void> _saveManual() async {
+  final prefs = await SharedPreferences.getInstance();
+  final raw = happGeminiManualEncode(happGeminiManualMarks, DateTime.now());
+  if (raw == '{}') {
+    await prefs.remove(happGeminiManualPrefKey);
+  } else {
+    await prefs.setString(happGeminiManualPrefKey, raw);
+  }
+}
+
+/// Marks [tag] of [profileId] as «Gemini не работает здесь» for [happGeminiManualFor]; the lists and
+/// the Gemini mode see it at once.
+Future<void> happGeminiMarkBlocked(ProviderContainer ref, String profileId, String tag) async {
+  happGeminiManualMarks[happGeminiKey(profileId, tag)] = DateTime.now().add(happGeminiManualFor);
+  ref.read(happGeminiCache.notifier).state = {...ref.read(happGeminiCache)};
+  HappCheckLog.add('gemini', 'marked by hand: [$tag] Gemini does not work here (6 h)');
+  await _saveManual();
+}
+
+/// Removes the hand mark of [tag] of [profileId].
+Future<void> happGeminiUnmark(ProviderContainer ref, String profileId, String tag) async {
+  happGeminiManualMarks.remove(happGeminiKey(profileId, tag));
+  ref.read(happGeminiCache.notifier).state = {...ref.read(happGeminiCache)};
+  await _saveManual();
+}
+
+/// «Сбросить отметки»: drops every hand mark (of [profileId], or all).
+Future<int> happGeminiClearMarks(ProviderContainer ref, {String? profileId}) async {
+  final before = happGeminiManualMarks.length;
+  if (profileId == null) {
+    happGeminiManualMarks.clear();
+  } else {
+    happGeminiManualMarks.removeWhere((k, _) => k.startsWith('$profileId|'));
+  }
+  ref.read(happGeminiCache.notifier).state = {...ref.read(happGeminiCache)};
+  await _saveManual();
+  return before - happGeminiManualMarks.length;
+}
+
+/// How many hand marks are in force now.
+int happGeminiManualCount(DateTime now) => happGeminiManualMarks.values.where(now.isBefore).length;
 
 /// Where the results are kept between app starts (the Gemini mode and its failover need them
 /// after Android restarted the app; the list shows only the last 15 minutes).
@@ -327,9 +422,15 @@ Map<String, HappGeminiResult> happGeminiDecode(String? raw, DateTime now) {
 }
 
 /// The results (the list shows the last 15 minutes of them), kept between app starts.
-final happGeminiCache = StateProvider<Map<String, HappGeminiResult>>(
-  (ref) => happGeminiDecode(ref.read(sharedPreferencesProvider).valueOrNull?.getString(happGeminiCachePrefKey), DateTime.now()),
-);
+final happGeminiCache = StateProvider<Map<String, HappGeminiResult>>((ref) {
+  final prefs = ref.read(sharedPreferencesProvider).valueOrNull;
+  final now = DateTime.now();
+  // build-117: the hand marks come back with the results
+  happGeminiManualMarks
+    ..clear()
+    ..addAll(happGeminiManualDecode(prefs?.getString(happGeminiManualPrefKey), now));
+  return happGeminiDecode(prefs?.getString(happGeminiCachePrefKey), now);
+});
 
 /// Build-113: the country Google itself placed each server in (from the exact check), by
 /// [happGeminiKey]; shown beside the row's Gemini mark. Kept between starts like the results.
@@ -454,8 +555,8 @@ void happShowGeminiLegend(BuildContext context) {
             const SizedBox(height: 8),
             line(
               const HappGeminiMark(HappGeminiVerdict.ok),
-              'Синий — Google ответил через этот сервер, что Gemini доступен (рядом — страна, в которой Google видит сервер). Регион аккаунта Google проверка не учитывает',
-              'Blue — Google answered through this server that Gemini is available (beside it, the country Google places the server in). The Google account\'s own region is not part of the check',
+              'Синий — вероятно, работает: Google без входа в аккаунт ответил через этот сервер, что Gemini доступен, и страна сервера есть в списке стран приложения Gemini (рядом — эта страна). Приложение со входом в аккаунт может решить иначе — тогда «Gemini не работает здесь» в режиме Gemini',
+              'Blue — probably works: signed out, Google answered through this server that Gemini is available, and the server\'s country is on the Gemini app\'s list (shown beside it). The signed-in app may decide otherwise — then «Gemini does not work here» in the Gemini mode',
             ),
             line(
               const HappGeminiMark(HappGeminiVerdict.unknown),
@@ -469,7 +570,7 @@ void happShowGeminiLegend(BuildContext context) {
             ),
             line(
               const HappGeminiMark(HappGeminiVerdict.blocked),
-              'Серый — Google ответил, что Gemini для этого сервера недоступен (рядом — страна, в которой Google его видит)',
+              'Серый — Google ответил, что Gemini для этого сервера недоступен (рядом — страна, в которой Google его видит), или вы отметили «Gemini не работает здесь» (6 ч)',
               'Grey — Google answered that Gemini is not available in the server\'s region',
             ),
             line(
@@ -757,7 +858,7 @@ Future<bool> happGeminiTest(BuildContext context, ProfileEntity profile, {String
       if (context.mounted && !quiet) {
         _snack(
           context,
-          ok == 0 ? 'Gemini не работает ни через один сервер$note' : 'Gemini работает через серверов: $ok$note. Лучшие сверху',
+          ok == 0 ? 'Gemini не работает ни через один сервер$note' : 'Gemini, вероятно, работает (веб) через серверов: $ok$note. Лучшие сверху',
           ok == 0 ? 'Gemini works through no server$noteEn' : 'Gemini works through $ok servers$noteEn. Best on top',
           legend: true,
         );

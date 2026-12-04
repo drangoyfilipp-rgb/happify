@@ -12,6 +12,7 @@ import 'package:hiddify/features/happ/happ_home.dart';
 import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happ_server_health.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
+import 'package:hiddify/features/happ/happify_gemini_phone.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
@@ -69,7 +70,10 @@ HappGeminiResult? happGeminiWithin(
   DateTime now,
   Duration maxAge,
 ) {
-  final r = cache[happGeminiKey(profileId, tag)];
+  final key = happGeminiKey(profileId, tag);
+  final r = cache[key];
+  // build-117: a hand mark «Gemini не работает здесь» is a block while it lasts
+  if (happGeminiManuallyBlocked(key, now)) return (verdict: HappGeminiVerdict.blocked, ping: r?.ping ?? 0, at: now);
   if (r == null || now.difference(r.at) > maxAge) return null;
   return r;
 }
@@ -605,8 +609,15 @@ Future<String?> _switchToBest(
           prefs,
           HappNotifyType.geminiSwitched,
           isRu: isRu,
-          ru: ('Gemini: сервер сменён', from == null ? 'Сейчас: $name' : 'Gemini заблокирован на $was → переключил на $name'),
-          en: ('Gemini: server switched', from == null ? 'Now: $name' : 'Gemini blocked on $was → switched to $name'),
+          // build-117: the Gemini app keeps a refusal for a while — say so
+          ru: (
+            'Gemini: сервер сменён',
+            '${from == null ? 'Сейчас: $name' : 'Gemini заблокирован на $was → переключил на $name'}. ${happGeminiAppRestartHint.ru}',
+          ),
+          en: (
+            'Gemini: server switched',
+            '${from == null ? 'Now: $name' : 'Gemini blocked on $was → switched to $name'}. ${happGeminiAppRestartHint.en}',
+          ),
         ),
       );
     }
@@ -858,6 +869,8 @@ Future<void> happGeminiModeAutoRun(ProviderContainer ref) async {
   final status = ref.read(connectionNotifierProvider).valueOrNull;
   final connected = status is Connected || status is HotReloading;
   _ModeRun.connected = connected;
+  // build-117: which of Google's apps the tunnel carries, IPv6, location — into «Журнал проверки»
+  if (connected) unawaited(Future<void>.delayed(const Duration(seconds: 3), happGeminiPhoneCheck));
   if (!connected) {
     final context = rootNavKey.currentContext;
     if (context == null || !context.mounted) return;
@@ -951,8 +964,8 @@ Future<void> happGeminiModeAutoRun(ProviderContainer ref) async {
     if (kept != null) {
       final ping = happGeminiOf(ref.read(happGeminiCache), profile.id, kept, DateTime.now())?.ping ?? 0;
       _modeSnack(
-        'Gemini: подключено к ${happCleanName(kept)}${ping > 0 ? ' ($ping мс)' : ''}',
-        'Gemini: connected to ${happCleanName(kept)}${ping > 0 ? ' ($ping ms)' : ''}',
+        'Gemini: подключено к ${happCleanName(kept)}${ping > 0 ? ' ($ping мс)' : ''}. Если приложение Gemini пишет про регион — остановите и откройте его снова',
+        'Gemini: connected to ${happCleanName(kept)}${ping > 0 ? ' ($ping ms)' : ''}. If the Gemini app mentions the region, force-stop and reopen it',
       );
     } else {
       _modeSnack('Не нашёл сервер, через который работает Gemini — сервер не меняю', 'Found no server Gemini works through — the server stays');
@@ -1048,6 +1061,7 @@ class HappGeminiModeSwitch extends ConsumerWidget {
     final on = ref.watch(HappifyPrefs.geminiMode);
     final checking = ref.watch(happGeminiModeChecking);
     final progress = checking == null ? null : happGeminiProgressOf(ref.watch(happGeminiPending), ref.watch(happGeminiTotal), checking);
+    ref.watch(happGeminiCache); // the hand marks' count
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
       child: Column(
@@ -1081,6 +1095,46 @@ class HappGeminiModeSwitch extends ConsumerWidget {
             style: TextStyle(fontSize: 12, color: Theme.of(context).hintColor),
           ),
           if (on && checking != null) HappGeminiModeProgress(progress: progress),
+          if (on) ...[
+            const SizedBox(height: 10),
+            // build-117: the app said «недоступен в вашем регионе» here although the check said OK
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                FilledButton.tonalIcon(
+                  icon: const Icon(Icons.block_rounded, size: 18),
+                  label: Text(hr(context, 'Gemini не работает здесь', 'Gemini does not work here')),
+                  onPressed: () => happGeminiNotWorkingHere(context, ProviderScope.containerOf(context, listen: false)),
+                ),
+                if (happGeminiManualCount(DateTime.now()) > 0)
+                  TextButton(
+                    onPressed: () async {
+                      final n = await happGeminiClearMarks(ProviderScope.containerOf(context, listen: false));
+                      if (context.mounted) _snack(context, 'Сброшено отметок: $n', 'Marks reset: $n');
+                    },
+                    child: Text(
+                      hr(
+                        context,
+                        'Сбросить отметки (${happGeminiManualCount(DateTime.now())})',
+                        'Reset marks (${happGeminiManualCount(DateTime.now())})',
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              hr(
+                context,
+                'Проверка смотрит, что Google отвечает серверу без входа в аккаунт («вероятно, работает»). Если приложение Gemini всё равно пишет «недоступен в вашем регионе» — нажмите кнопку: сервер будет пропускаться 6 часов',
+                'The check sees what Google tells the server signed out («probably works»). If the Gemini app still says «not available in your region», tap the button: the server is skipped for 6 hours',
+              ),
+              style: TextStyle(fontSize: 11, color: Theme.of(context).hintColor),
+            ),
+            const SizedBox(height: 8),
+            const HappGeminiPhoneCheckView(),
+          ],
         ],
       ),
     );
@@ -1103,7 +1157,26 @@ class HappGeminiModeChip extends ConsumerWidget {
         : hr(context, 'Gemini: проверено ${progress.done} из ${progress.total}', 'Gemini: checked ${progress.done} of ${progress.total}');
     return Padding(
       padding: const EdgeInsets.only(top: 6, bottom: 2),
-      child: InputChip(
+      child: Wrap(
+        spacing: 6,
+        alignment: WrapAlignment.center,
+        children: [
+          _modeChip(context, checking, label),
+          // build-117: one tap when the Gemini app refuses on this server
+          if (checking == null && ref.watch(serviceRunningProvider))
+            ActionChip(
+              avatar: const Icon(Icons.block_rounded, size: 16),
+              label: Text(hr(context, 'Не работает здесь', 'Not working here')),
+              visualDensity: VisualDensity.compact,
+              tooltip: hr(context, 'Gemini не работает на этом сервере — отметить и переключить', 'Gemini does not work on this server — mark it and switch'),
+              onPressed: () => happGeminiNotWorkingHere(context, ProviderScope.containerOf(context, listen: false)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _modeChip(BuildContext context, String? checking, String label) => InputChip(
         avatar: checking == null
             ? const Icon(Icons.auto_awesome_rounded, size: 16, color: Color(0xFF4F8BF9))
             : const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
@@ -1116,11 +1189,10 @@ class HappGeminiModeChip extends ConsumerWidget {
         onPressed: () => showModalBottomSheet<void>(
           context: context,
           showDragHandle: true,
-          builder: (_) => const SafeArea(child: HappGeminiModeSwitch()),
+          isScrollControlled: true,
+          builder: (_) => const SafeArea(child: SingleChildScrollView(child: HappGeminiModeSwitch())),
         ),
-      ),
-    );
-  }
+      );
 }
 
 /// «Проверено X из N · Отменить» under the mode switch while the mode's own check runs.

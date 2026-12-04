@@ -26,6 +26,26 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
         /** The running service, so the app can read its always-on and lockdown (kill switch) state. */
         @Volatile
         var current: VPNService? = null
+
+        /**
+         * Build-117: the apps the Gemini app's answer depends on. The Gemini app is a shell: its
+         * requests and its region check go through the Google app and Play services (one uid with
+         * the services framework); Chrome and WebView open gemini.google.com. In the Gemini mode
+         * they always go through the tunnel, whatever «Мимо VPN» or the per-app lists say.
+         */
+        val GOOGLE_PACKAGES = listOf(
+            "com.google.android.apps.bard",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.gms",
+            "com.google.android.gsf",
+            "com.android.vending",
+            "com.android.chrome",
+            "com.google.android.webview",
+        )
+
+        /** Build-117: how the last tunnel was set up (for «Проверка телефона» and the check log). */
+        @Volatile
+        var lastRouting: Map<String, Any> = emptyMap()
     }
 
     private val service = BoxService(this, this)
@@ -142,6 +162,14 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
             builder.addAddress(address.address(), address.prefix())
         }
 
+        // build-117: the Gemini mode (see GOOGLE_PACKAGES and the IPv6 route below)
+        val geminiMode = Settings.happifyGeminiMode
+        val google = if (geminiMode) GOOGLE_PACKAGES.toSet() else emptySet()
+        var v6Routed = false
+        var v6Blackholed = false
+        var routingMode = "all"
+        val listed = mutableSetOf<String>()
+
         if (options.autoRoute) {
             if (options.dnsMode.value != Libbox.DNSModeDisabled) {
                 val dnsServerAddress = options.dnsServerAddress
@@ -168,6 +196,7 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
                 } else {
                     builder.addRoute("::", 0)
                 }
+                v6Routed = true
 
                 val inet4RouteExcludeAddress = options.inet4RouteExcludeAddress
                 while (inet4RouteExcludeAddress.hasNext()) {
@@ -189,6 +218,7 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
 
                 val inet6RouteAddress = options.inet6RouteRange
                 if (inet6RouteAddress.hasNext()) {
+                    v6Routed = true
                     while (inet6RouteAddress.hasNext()) {
                         val address = inet6RouteAddress.next()
                         builder.addRoute(address.address(), address.prefix())
@@ -196,17 +226,36 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
                 }
             }
 
+            // Build-117: with IPv4 only (the Gemini mode) the core asks for no IPv6 route. Below
+            // Android 13 that left IPv6 OUTSIDE the tunnel: an app with an IPv6 address for Google
+            // (Private DNS answers AAAA) went straight out over Wi-Fi / mobile with the phone's own,
+            // Russian address — the Gemini app said «недоступен в вашем регионе (1060)» while the
+            // check, over the server's IPv4, said OK. Now every IPv6 packet enters the tunnel, where
+            // the IPv4-only core drops it, and the apps fall back to IPv4 through the server.
+            if (geminiMode && !v6Routed) {
+                builder.addRoute("::", 0)
+                v6Routed = true
+                v6Blackholed = true
+                Log.i("VpnService", "Gemini mode: IPv6 routed into the tunnel (dropped there), no leak")
+            }
+
             // Happify «Мимо VPN»: these apps stay out of the tunnel whatever the per-app settings say.
             // Android takes either an allow list or a deny list, never both: with an allow list they
             // are left out of it; otherwise they join the deny list.
-            val bypass = Settings.happifyBypassApps.toSet()
+            // Build-117: in the Gemini mode Google's apps are never left out (GOOGLE_PACKAGES).
+            val bypass = Settings.happifyBypassApps.toSet() - google
             if (Settings.perAppProxyEnabled) {
                 val appList = Settings.perAppProxyList.filter { it.isNotBlank() }
                 if (Settings.perAppProxyMode == PerAppProxyMode.INCLUDE) {
-                    addIncludeList(builder, appList, bypass)
+                    routingMode = "include"
+                    val wanted = (appList + google).distinct()
+                    listed += wanted.filter { it !in bypass }
+                    addIncludeList(builder, wanted, bypass)
 //                    addIncludePackage(builder,packageName)
                 } else {
-                    (appList + bypass).distinct().forEach {
+                    routingMode = "exclude"
+                    (appList + bypass).distinct().filter { it !in google }.forEach {
+                        listed += it
                         addExcludePackage(builder,it)
                     }
                     addExcludePackage(builder,packageName)
@@ -214,20 +263,30 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
             } else {
                 val includePackage = options.includePackage
                 if (includePackage.hasNext()) {
+                    routingMode = "include"
                     val included = mutableListOf<String>()
                     while (includePackage.hasNext()) {
                         included.add(includePackage.next())
                     }
-                    addIncludeList(builder, included, bypass)
+                    val wanted = (included + google).distinct()
+                    listed += wanted.filter { it !in bypass }
+                    addIncludeList(builder, wanted, bypass)
                     //                    addIncludePackage(builder,packageName)
                 }else {
+                    routingMode = "exclude"
                     val excludePackage = options.excludePackage
                     if (excludePackage.hasNext()) {
                         while (excludePackage.hasNext()) {
-                            addExcludePackage(builder, excludePackage.next())
+                            val pkg = excludePackage.next()
+                            if (pkg in google) continue
+                            listed += pkg
+                            addExcludePackage(builder, pkg)
                         }
                     }
-                    bypass.forEach { addExcludePackage(builder, it) }
+                    bypass.forEach {
+                        listed += it
+                        addExcludePackage(builder, it)
+                    }
 
                     addExcludePackage(builder, packageName)
                 }
@@ -249,6 +308,28 @@ class VPNService : VpnService(), PlatformInterfaceWrapper {
         }
 
         val pfd = builder.establish() ?: error("android: the application is not prepared or is revoked")
+        // build-117: what the Gemini app's traffic gets — logged and kept for «Проверка телефона»
+        val inTunnel = GOOGLE_PACKAGES.associateWith { pkg ->
+            when (routingMode) {
+                "include" -> pkg in listed
+                "exclude" -> pkg !in listed
+                else -> true
+            }
+        }
+        lastRouting = mapOf(
+            "gemini_mode" to geminiMode,
+            "mode" to routingMode,
+            "v6_routed" to v6Routed,
+            "v6_blackholed" to v6Blackholed,
+            "sdk" to Build.VERSION.SDK_INT,
+            "in_tunnel" to inTunnel,
+            "at" to System.currentTimeMillis(),
+        )
+        Log.i(
+            "VpnService",
+            "tunnel: gemini=$geminiMode mode=$routingMode v6Routed=$v6Routed sdk=${Build.VERSION.SDK_INT} google apps: " +
+                inTunnel.entries.joinToString { "${it.key.substringAfterLast('.')}=${if (it.value) "VPN" else "BYPASS"}" }
+        )
         service.fileDescriptor = pfd
         return pfd.fd
     }

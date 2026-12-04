@@ -157,6 +157,65 @@ class HappifyChannel : FlutterPlugin, MethodChannel.MethodCallHandler {
         return mapOf("ok" to (hit != null), "networks" to networks.size, "validated" to validated, "detail" to (hit ?: "no answer"))
     }
 
+    private fun routingReport(ctx: Context): Map<String, Any?> {
+        val pm = ctx.packageManager
+        val last = com.hiddify.hiddify.bg.VPNService.lastRouting
+        @Suppress("UNCHECKED_CAST")
+        val inTunnel = last["in_tunnel"] as? Map<String, Boolean> ?: emptyMap()
+        val apps = com.hiddify.hiddify.bg.VPNService.GOOGLE_PACKAGES.map { pkg ->
+            val installed = runCatching { pm.getApplicationInfo(pkg, 0); true }.getOrDefault(false)
+            fun granted(perm: String) =
+                installed && runCatching { pm.checkPermission(perm, pkg) == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
+            mapOf(
+                "package" to pkg,
+                "installed" to installed,
+                "in_tunnel" to inTunnel[pkg],
+                "fine_location" to granted(android.Manifest.permission.ACCESS_FINE_LOCATION),
+                "coarse_location" to granted(android.Manifest.permission.ACCESS_COARSE_LOCATION),
+            )
+        }
+        val locationOn = runCatching {
+            val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) lm.isLocationEnabled
+            else lm.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER) ||
+                lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)
+        }.getOrDefault(false)
+        // the phone's own networks (under the tunnel): a global IPv6 address, Private DNS
+        var underlyingV6 = false
+        var privateDns: String? = null
+        runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            @Suppress("DEPRECATION")
+            val networks = cm.allNetworks
+            for (n in networks) {
+                val caps = cm.getNetworkCapabilities(n) ?: continue
+                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                val lp = cm.getLinkProperties(n) ?: continue
+                if (lp.linkAddresses.any {
+                        val a = it.address
+                        a is java.net.Inet6Address && !a.isLinkLocalAddress && !a.isSiteLocalAddress &&
+                            !a.isLoopbackAddress && (a.address[0].toInt() and 0xfe) != 0xfc
+                    }) underlyingV6 = true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && lp.isPrivateDnsActive) {
+                    privateDns = lp.privateDnsServerName ?: "auto"
+                }
+            }
+        }
+        return mapOf(
+            "sdk" to Build.VERSION.SDK_INT,
+            "connected_routing" to last.isNotEmpty(),
+            "gemini_mode" to last["gemini_mode"],
+            "mode" to last["mode"],
+            "v6_routed" to last["v6_routed"],
+            "v6_blackholed" to last["v6_blackholed"],
+            "location_on" to locationOn,
+            "underlying_ipv6" to underlyingV6,
+            "private_dns" to privateDns,
+            "apps" to apps,
+        )
+    }
+
     /** Runs [work] off the main thread and answers on it. */
     private fun background(result: MethodChannel.Result, work: () -> Any?) {
         Thread {
@@ -236,6 +295,10 @@ class HappifyChannel : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val timeout = call.argument<Number>("timeout_ms")?.toInt() ?: 4000
                 background(result) { directProbe(ctx, urls, timeout) }
             }
+
+            // build-117: «Проверка телефона» for the Gemini app — how the tunnel routes Google's
+            // apps, whether they may read the phone's location, IPv6 and Private DNS underneath
+            "routing_report" -> background(result) { routingReport(ctx) }
 
             else -> result.notImplemented()
         }
