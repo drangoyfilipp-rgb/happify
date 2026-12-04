@@ -113,6 +113,50 @@ class HappifyChannel : FlutterPlugin, MethodChannel.MethodCallHandler {
         return true
     }
 
+    /**
+     * Build-112: each of [urls] fetched on every non-VPN network the phone has, bound to it
+     * (Network.openConnection), so the request never enters the tunnel. Any HTTP answer is «the
+     * internet works». Also reports whether Android itself validated such a network.
+     */
+    private fun directProbe(ctx: Context, urls: List<String>, timeoutMs: Int): Map<String, Any?> {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        @Suppress("DEPRECATION")
+        val networks = cm.allNetworks.filter { n ->
+            val caps = cm.getNetworkCapabilities(n) ?: return@filter false
+            !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) &&
+                caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+        val validated = networks.any { n ->
+            cm.getNetworkCapabilities(n)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        }
+        if (networks.isEmpty()) return mapOf("ok" to false, "networks" to 0, "validated" to false, "detail" to "no network")
+        val found = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val latch = java.util.concurrent.CountDownLatch(networks.size * urls.size)
+        for (n in networks) for (u in urls) {
+            Thread {
+                try {
+                    val conn = n.openConnection(java.net.URL(u)) as java.net.HttpURLConnection
+                    conn.connectTimeout = timeoutMs
+                    conn.readTimeout = timeoutMs
+                    conn.instanceFollowRedirects = false
+                    conn.requestMethod = "HEAD"
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    if (code > 0) found.compareAndSet(null, "$u → $code")
+                } catch (e: Exception) {
+                } finally {
+                    latch.countDown()
+                }
+            }.start()
+        }
+        val deadline = System.currentTimeMillis() + timeoutMs + 1500
+        while (found.get() == null && latch.count > 0 && System.currentTimeMillis() < deadline) {
+            latch.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        val hit = found.get()
+        return mapOf("ok" to (hit != null), "networks" to networks.size, "validated" to validated, "detail" to (hit ?: "no answer"))
+    }
+
     /** Runs [work] off the main thread and answers on it. */
     private fun background(result: MethodChannel.Result, work: () -> Any?) {
         Thread {
@@ -182,6 +226,15 @@ class HappifyChannel : FlutterPlugin, MethodChannel.MethodCallHandler {
                         runCatching { pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString() }.getOrDefault(pkg)
                     }
                 }
+            }
+
+            // build-112: is the internet there WITHOUT the VPN? Asked on the phone's own networks
+            // (Wi-Fi / mobile under the tunnel), never through the tunnel itself
+            "direct_probe" -> {
+                @Suppress("UNCHECKED_CAST")
+                val urls = (call.argument<List<String>>("urls") ?: emptyList())
+                val timeout = call.argument<Number>("timeout_ms")?.toInt() ?: 4000
+                background(result) { directProbe(ctx, urls, timeout) }
             }
 
             else -> result.notImplemented()

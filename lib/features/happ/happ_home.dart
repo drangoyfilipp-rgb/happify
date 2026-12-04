@@ -1363,6 +1363,7 @@ class HappServerList extends HookConsumerWidget {
     final hidden = happHiddenServers(prefs, profile.id);
     // «Лучшие для Gemini»: the results of the last 15 minutes, and whether the rows go by them
     final geminiCache = ref.watch(happGeminiCache);
+    final geminiCountries = ref.watch(happGeminiCountries);
     final geminiTesting = ref.watch(happGeminiPending.select((p) => p[profile.id])) ?? const <String>{};
     final geminiSorted = ref.watch(happGeminiSorted.select((s) => s.contains(profile.id)));
     HappGeminiResult? gem(String tag) => happGeminiOf(geminiCache, profile.id, tag, now);
@@ -1647,6 +1648,7 @@ class HappServerList extends HookConsumerWidget {
             ? happCoreDelay(proxy)
             : happRowPing(gemini: gem(proxy.tag), core: happCoreMeasure(proxy), probe: probeOf(proxy.tag), cached: happCoreDelay(proxy)),
         gemini: proxy.isGroup ? null : happRowGemini(gem(proxy.tag), core: happCoreMeasure(proxy), probe: probeOf(proxy.tag)),
+        geminiCountry: proxy.isGroup || gem(proxy.tag) == null ? null : happGeminiCountryOf(geminiCountries, profile.id, proxy.tag),
         speed: proxy.isGroup ? null : happFreshSpeed(speeds, proxy.tag, now),
         measuring:
             (pending?.containsKey(proxy.tag) ?? false) ||
@@ -1710,6 +1712,7 @@ class HappServerList extends HookConsumerWidget {
       // the last delay the core measured (or the Gemini check); nothing when it never did
       ping: happRowPing(gemini: gem(s.tag), probe: probeOf(s.tag), cached: cached[s.tag]),
       gemini: s.icon != null ? null : happRowGemini(gem(s.tag), probe: probeOf(s.tag)),
+      geminiCountry: s.icon != null || gem(s.tag) == null ? null : happGeminiCountryOf(geminiCountries, profile.id, s.tag),
       speed: happFreshSpeed(speeds, s.tag, now),
       measuring: (pending?.containsKey(s.tag) ?? false) || geminiTesting.contains(s.tag),
       switching: switching.value == s.tag,
@@ -1810,10 +1813,14 @@ class HappServerRow extends StatelessWidget {
     this.title,
     this.speed,
     this.gemini,
+    this.geminiCountry,
   });
 
   /// «Лучшие для Gemini»: the last check of this server (15 min); null when none.
   final HappGeminiVerdict? gemini;
+
+  /// Build-113: Google's own country of the server (the exact Gemini check), beside the mark.
+  final String? geminiCountry;
 
   final String name;
 
@@ -1925,7 +1932,7 @@ class HappServerRow extends StatelessWidget {
                   if (gemini case final g? when !measuring && !switching)
                     Padding(
                       padding: const EdgeInsetsDirectional.only(start: 6),
-                      child: HappGeminiBadge(g),
+                      child: HappGeminiBadge(g, country: geminiCountry),
                     ),
                   if (speed case final bps? when !measuring && !switching)
                     Padding(
@@ -2071,18 +2078,31 @@ class HappGeminiIcon extends HookWidget {
 /// answer but the region was not checked, grey when Google said the region is not served, a red
 /// outline when the server did not answer in time. A tap explains the colours.
 class HappGeminiBadge extends StatelessWidget {
-  const HappGeminiBadge(this.verdict, {super.key});
+  const HappGeminiBadge(this.verdict, {super.key, this.country});
   final HappGeminiVerdict verdict;
+
+  /// Build-113: the country Google itself placed the server in (the exact check).
+  final String? country;
 
   @override
   Widget build(BuildContext context) {
     final (ru, en) = switch (verdict) {
-      HappGeminiVerdict.ok => ('Gemini работает', 'Gemini works'),
+      HappGeminiVerdict.ok => (
+        'Gemini доступен для этого сервера${country == null ? '' : ' (Google видит: $country)'} — без учёта региона аккаунта',
+        'Gemini is available for this server${country == null ? '' : ' (Google sees: $country)'} — the account region not included',
+      ),
+      HappGeminiVerdict.unknown => (
+        'Google ответил, но не сказал, доступен ли Gemini — не считаю рабочим',
+        'Google answered without saying whether Gemini is available — not counted as working',
+      ),
       HappGeminiVerdict.reachable => (
         'Gemini отвечает, регион не проверен (отключитесь для полной проверки)',
         'Gemini answers, region not checked (disconnect for the full check)',
       ),
-      HappGeminiVerdict.blocked => ('Gemini недоступен в регионе сервера', 'Gemini is not served in this region'),
+      HappGeminiVerdict.blocked => (
+        'Gemini недоступен: Google видит сервер в ${country ?? 'неподдерживаемой стране'}',
+        'Gemini is not available: Google places the server in ${country ?? 'an unsupported country'}',
+      ),
       HappGeminiVerdict.noAnswer => ('Сервер не ответил вовремя', 'The server did not answer in time'),
     };
     return Tooltip(
@@ -2090,7 +2110,23 @@ class HappGeminiBadge extends StatelessWidget {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: () => happShowGeminiLegend(context),
-        child: Padding(padding: const EdgeInsets.all(2), child: HappGeminiMark(verdict)),
+        child: Padding(
+          padding: const EdgeInsets.all(2),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              HappGeminiMark(verdict),
+              if (country != null)
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 2),
+                  child: Text(
+                    country!,
+                    style: TextStyle(fontSize: 10, height: 1, color: HappGeminiMark.colorOf(verdict)),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }

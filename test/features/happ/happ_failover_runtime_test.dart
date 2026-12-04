@@ -12,6 +12,7 @@ import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_machine.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_runtime.dart';
+import 'package:hiddify/features/happ/reliability/happ_platform.dart';
 import 'package:hiddify/features/happ/reliability/happ_user_pick.dart';
 import 'package:hiddify/features/proxy/data/proxy_data_providers.dart';
 import 'package:hiddify/features/proxy/data/proxy_repository.dart';
@@ -115,6 +116,7 @@ void main() {
     bool fast = false,
     Future<bool?> Function()? port,
     void Function(_Api api)? setUp,
+    Future<HappDirectProbe?> Function(List<String> urls, {Duration timeout})? direct,
   }) async {
     SharedPreferences.setMockInitialValues({
       'haptic_feedback': false,
@@ -149,6 +151,7 @@ void main() {
         backgroundChecks: fast,
         onMobileData: () async => false,
         fallbackProbe: port,
+        directProbe: direct ?? (urls, {timeout = Duration.zero}) async => null,
       );
       ref.onDispose(r.dispose);
       return r;
@@ -250,7 +253,11 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
     await tester.pump(const Duration(seconds: 10));
     await tester.pump(const Duration(seconds: 10));
-    expect(api.count(happCoreDirectTag), 2, reason: "the core's direct outbound, by its real tag, two sites at once");
+    expect(
+      api.count(happCoreDirectTag),
+      happDirectUrls('https://test/204').length,
+      reason: "the core's direct outbound, by its real tag, every direct site at once (build-112: ya.ru, vk.com, gosuslugi.ru, the test URL)",
+    );
     expect(api.calls, isNot(contains('direct')));
     // the user picks a server meanwhile: its check is due in 5 s, while the direct check still runs
     api.hold.remove(happMainSelectorTag);
@@ -421,6 +428,57 @@ void main() {
     await tester.pump(const Duration(seconds: 10));
     expect(runtime.machine.current, _stockholm, reason: 'verified through the port, kept');
     expect(container.read(happProbeStore)[happGeminiKey('p', _helsinki)]?.ms, -1);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-112 root cause: the direct check fails but other servers answer — switched, not «no internet»', (tester) async {
+    await connect(
+      tester,
+      selected: _prague,
+      saved: _prague,
+      fast: true,
+      setUp: (a) => a.dead.addAll({happMainSelectorTag, _prague, happCoreDirectTag}),
+      direct: (urls, {timeout = Duration.zero}) async => (ok: false, validated: false, networks: 1, detail: 'no answer'),
+    );
+    for (var i = 0; i < 40 && runtime.machine.current == _prague; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(runtime.machine.current, isNot(_prague));
+    expect(runtime.machine.level, isNot(HappLiveness.noInternet));
+    expect(repository.selects, isNotEmpty);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-112: nothing answers anywhere — «no internet», the server stays', (tester) async {
+    await connect(
+      tester,
+      selected: _prague,
+      saved: _prague,
+      fast: true,
+      setUp: (a) => a.dead.addAll({happMainSelectorTag, _prague, _helsinki, _stockholm, happCoreDirectTag}),
+      direct: (urls, {timeout = Duration.zero}) async => (ok: false, validated: false, networks: 1, detail: 'no answer'),
+    );
+    for (var i = 0; i < 40 && runtime.machine.level != HappLiveness.noInternet; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(runtime.machine.level, HappLiveness.noInternet);
+    expect(repository.selects, isEmpty);
+    await disconnect(tester);
+  });
+
+  testWidgets('build-112: the phone\'s own network answers directly though the core\'s direct does not — switched', (tester) async {
+    await connect(
+      tester,
+      selected: _prague,
+      saved: _prague,
+      fast: true,
+      setUp: (a) => a.dead.addAll({happMainSelectorTag, _prague, happCoreDirectTag}),
+      direct: (urls, {timeout = Duration.zero}) async => (ok: true, validated: true, networks: 1, detail: 'https://ya.ru → 200'),
+    );
+    for (var i = 0; i < 40 && runtime.machine.current == _prague; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(runtime.machine.current, isNot(_prague));
     await disconnect(tester);
   });
 }

@@ -197,6 +197,45 @@ const happGeminiProxyDomains = [
   'labs.google',
 ];
 
+/// Build-113: Google's own domains (the Gemini page pulls scripts, sign-in and APIs from all of
+/// them). In the Gemini mode they all leave by the selected server, so Google sees one address.
+const happGoogleDomains = [
+  'google.com',
+  'gstatic.com',
+  'googleapis.com',
+  'googleusercontent.com',
+  'googletagmanager.com',
+  'gvt1.com',
+  'gvt2.com',
+  'ggpht.com',
+  'google',
+  ...happGeminiProxyDomains,
+];
+
+/// Build-113: the rules the Gemini mode puts in front of everything else:
+/// - QUIC (UDP 443) to Google is refused, so Chrome and the Gemini app fall back to TCP — the same
+///   way out the exact check measures (some servers carry UDP by another exit, or not at all);
+/// - every Google domain goes through the selected server (and, being a proxy rule, its DNS
+///   through the remote DNS), ahead of any direct list of a routing profile.
+/// With the mode on the apps also get IPv4 only (see the IPv6 mode in ConfigOptions), the family
+/// the exact check uses.
+List<Rule> happGeminiModeRules() => [
+  Rule(
+    name: 'happify:gemini-mode-no-quic',
+    enabled: true,
+    outbound: Outbound.block,
+    network: Network.udp,
+    portRanges: const ['443'],
+    domainSuffixes: happGoogleDomains,
+  ),
+  Rule(
+    name: 'happify:gemini-mode-google',
+    enabled: true,
+    outbound: Outbound.proxy,
+    domainSuffixes: happGoogleDomains,
+  ),
+];
+
 /// The rules of a Happ profile, in its RouteOrder. Domain and IP lists are separate rules, so a rule set
 /// never has to match together with a domain list.
 List<Rule> happRoutingRules(Map<String, dynamic> profile) {

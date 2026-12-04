@@ -8,6 +8,7 @@ import 'package:hiddify/core/model/region.dart';
 import 'package:hiddify/core/utils/exception_handler.dart';
 import 'package:hiddify/core/utils/json_converters.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/happ/happify_routing.dart';
 import 'package:hiddify/features/happ/reliability/happ_diag_rule.dart';
 import 'package:hiddify/features/log/model/log_level.dart';
@@ -613,6 +614,7 @@ abstract class ConfigOptions {
     // };
 
     final mode = ref.watch(serviceMode);
+    final geminiMode = ref.watch(HappifyPrefs.geminiMode);
     // final reg = ref.watch(Preferences.region.notifier).raw();
     return SingboxConfigOption(
       region: ref.watch(region).name,
@@ -624,7 +626,9 @@ abstract class ConfigOptions {
       executeConfigAsIs: false,
       logLevel: ref.watch(logLevel),
       resolveDestination: ref.watch(resolveDestination),
-      ipv6Mode: ref.watch(ipv6Mode),
+      // build-113: IPv4 only in the Gemini mode — Google places a server's IPv6 exit apart from its
+      // IPv4 one, and the exact check goes over IPv4
+      ipv6Mode: geminiMode ? IPv6Mode.ipv4Only : ref.watch(ipv6Mode),
       remoteDnsAddress: ref.watch(remoteDnsAddress),
       remoteDnsDomainStrategy: ref.watch(remoteDnsDomainStrategy),
       directDnsAddress: ref.watch(directDnsAddress),
@@ -712,6 +716,8 @@ abstract class ConfigOptions {
         final preset = ref.watch(happifyRoutingRulesProvider);
         final own = ref.watch(rulesNotifierProvider);
         final rules = [
+          // build-113: the Gemini mode's Google rules go first (see happGeminiModeRules)
+          if (geminiMode) ...happGeminiModeRules(),
           ...preset,
           ...own.where((r) => preset.isEmpty || BuiltinRule.of(r) != BuiltinRule.bypassRegion),
           // «Диагностика»: a rule that matches no app, last, only so the core looks up which app

@@ -232,4 +232,21 @@ void main() {
     expect(HappCheckLog.text.split('\n').last, '20:47:05 [failover] line 249');
     HappCheckLog.clear();
   });
+
+  group('the direct-internet gate (build-112)', () {
+    test('never blocks the switch while other servers answer', () {
+      expect(happDirectDecision(directOk: false, serversAnswering: 2), isTrue);
+      expect(happDirectDecision(directOk: true, serversAnswering: 0), isTrue);
+      expect(happDirectDecision(directOk: false, serversAnswering: 0), isFalse);
+    });
+    test('asks sites reachable from Russia first, the test URL last, no duplicates', () {
+      expect(happDirectUrls('http://www.gstatic.com/generate_204'), [
+        'https://ya.ru',
+        'https://vk.com',
+        'https://www.gosuslugi.ru',
+        'http://www.gstatic.com/generate_204',
+      ]);
+      expect(happDirectUrls('https://ya.ru'), ['https://ya.ru', 'https://vk.com', 'https://www.gosuslugi.ru']);
+    });
+  });
 }

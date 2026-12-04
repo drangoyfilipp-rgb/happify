@@ -52,8 +52,10 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 /// How long a verdict counts for picking servers: «works» a bit longer than the list shows it,
 /// «blocked» much longer (a country does not change its mind within hours).
 abstract final class HappGeminiModeConfig {
-  static const okFor = Duration(minutes: 45);
-  static const blockedFor = Duration(hours: 6);
+  // build-113: short — Google re-places datacenter addresses and a server may change its exit, so
+  // both verdicts are asked again soon (and on every connect, by the watchdog)
+  static const okFor = Duration(minutes: 20);
+  static const blockedFor = Duration(minutes: 30);
 
   /// Candidates re-checked through the port before giving up.
   static const maxTrials = 4;
@@ -89,7 +91,8 @@ HappGeminiPools happGeminiPools(
     if (r == null) continue;
     if (r.verdict == HappGeminiVerdict.blocked) {
       blocked.add(t);
-    } else if (happGeminiUsable(r.verdict) && now.difference(r.at) <= HappGeminiModeConfig.okFor) {
+    } else if (r.verdict == HappGeminiVerdict.ok && now.difference(r.at) <= HappGeminiModeConfig.okFor) {
+      // build-113: only the exact check's «ok» (Google's own answer); «reachable» is unknown here
       gemini.add(t);
     }
   }
@@ -228,8 +231,9 @@ class HappGeminiWatch {
       case HappGeminiVerdict.ok || HappGeminiVerdict.reachable:
         blockedStreak = 0;
         return HappGeminiWatchAction.none;
-      case HappGeminiVerdict.noAnswer:
-        // a timeout says nothing about the region: neither confirms nor clears
+      case HappGeminiVerdict.noAnswer || HappGeminiVerdict.unknown:
+        // a timeout (or a page without Google's answer) says nothing about the region: neither
+        // confirms nor clears
         return HappGeminiWatchAction.none;
       case HappGeminiVerdict.blocked:
         blockedStreak++;
@@ -405,19 +409,20 @@ class HappGeminiWatchdog with InfraLogger {
     try {
       final current = group.selected;
       final epoch = _epoch;
-      final r = await happGeminiFullCheck(
+      final x = await happGeminiExactCheck(
         port: options.mixedPort,
         secret: happGeminiProxySecret(ref.container),
         testUrl: options.connectionTestUrl,
         cancelled: () => !_stillHere,
       );
+      final r = x.result;
       if (!_stillHere || epoch != _epoch) return;
       // the server moved while it was checked: this answer is not about the one in use
       if (ref.read(proxiesOverviewNotifierProvider).valueOrNull?.selected != current) {
         next = const Duration(seconds: 10);
         return;
       }
-      happGeminiStore(ref.container, profileId, current, r);
+      happGeminiStore(ref.container, profileId, current, r, country: x.country);
       final action = watch.onVerdict(
         r.verdict,
         DateTime.now(),
@@ -425,7 +430,7 @@ class HappGeminiWatchdog with InfraLogger {
         failoverBusy: happFailoverBusy(ref.read(happLivenessProvider)),
       );
       loggy.debug('gemini watchdog: [$current] ${r.verdict.name} → ${action.name}');
-      HappCheckLog.add('gemini', 'watchdog [$current]: ${r.verdict.name} ${r.ping}ms → ${action.name}');
+      HappCheckLog.add('gemini', 'watchdog [$current] exact: ${r.verdict.name}, Google: ${x.country ?? '?'}, ${x.why}, ${r.ping}ms → ${action.name}');
       // build-112: nothing at all through the server in use — the failover looks at once (it decides
       // whether the server is dead; a Gemini timeout alone never switches)
       if (r.verdict == HappGeminiVerdict.noAnswer && r.ping <= 0) happFailoverNudge('gemini check got no answer through [$current]');
@@ -540,16 +545,17 @@ Future<String?> _switchToBest(
       await Future<void>.delayed(const Duration(milliseconds: 150));
     }
     if (!live()) return calledOff();
-    final r = await happGeminiFullCheck(
+    final x = await happGeminiExactCheck(
       port: options.mixedPort,
       secret: happGeminiProxySecret(ref),
       testUrl: options.connectionTestUrl,
       cancelled: () => !live(),
       cancel: cancel,
     );
+    final r = x.result;
     if (!live()) return calledOff();
-    happGeminiStore(ref, profileId, tag, r);
-    HappCheckLog.add('gemini', 'candidate [$tag] through the port: ${r.verdict.name} ${r.ping}ms');
+    happGeminiStore(ref, profileId, tag, r, country: x.country);
+    HappCheckLog.add('gemini', 'candidate [$tag] exact: ${r.verdict.name}, Google: ${x.country ?? '?'}, ${x.why}, ${r.ping}ms');
     if (r.verdict == HappGeminiVerdict.ok) {
       kept = tag;
       break;
@@ -729,7 +735,30 @@ Future<void> happSetGeminiMode(ProviderContainer ref, bool on) async {
   final was = ref.read(HappifyPrefs.geminiMode);
   if (!on) happGeminiModeCancel(ref);
   await ref.read(HappifyPrefs.geminiMode.notifier).update(on);
-  if (on && (!was || ref.read(happGeminiModeChecking) == null)) unawaited(happGeminiModeAutoRun(ref));
+  if (on && (!was || ref.read(happGeminiModeChecking) == null)) {
+    // build-113: the mode changes the core's rules (Google via the server, no QUIC, IPv4 only), so
+    // a connected core reloads first; the check waits for it rather than measuring mid-reload
+    if (!was) await happAwaitReload(ref);
+    unawaited(happGeminiModeAutoRun(ref));
+  }
+}
+
+/// Waits (at most ~20 s) for a reload the settings just caused to finish: a moment for it to start,
+/// then until the connection is back to «connected». Nothing to wait for while disconnected.
+Future<void> happAwaitReload(ProviderContainer ref) async {
+  bool running() {
+    final s = ref.read(connectionNotifierProvider).valueOrNull;
+    return s != null && s is! Disconnected;
+  }
+
+  if (!running()) return;
+  await Future<void>.delayed(const Duration(milliseconds: 1500));
+  for (var i = 0; i < 37; i++) {
+    final s = ref.read(connectionNotifierProvider).valueOrNull;
+    if (s is Connected || s == null || s is Disconnected) break;
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+  }
+  await Future<void>.delayed(const Duration(seconds: 1));
 }
 
 /// The Gemini mode's own check: the subscription it runs on now (null: none). The mode switch, the

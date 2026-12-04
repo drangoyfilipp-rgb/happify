@@ -229,8 +229,10 @@ class HappFailoverRuntime with InfraLogger {
     @visibleForTesting this.guardEvery = const Duration(seconds: 5),
     @visibleForTesting this.busyMax = const Duration(minutes: 2),
     @visibleForTesting this.trialSettle = const Duration(milliseconds: 800),
+    @visibleForTesting Future<HappDirectProbe?> Function(List<String> urls, {Duration timeout})? directProbe,
     this.fallbackProbe,
   }) : _onMobileData = onMobileData,
+       _directProbe = directProbe,
        machine = HappFailoverMachine(timing: timing, autoSwitch: ref.read(happFailoverPref)),
        _screenEvents = screenEvents,
        _isScreenOn = isScreenOn;
@@ -256,6 +258,7 @@ class HappFailoverRuntime with InfraLogger {
 
   /// After a trial selection, before its probe through the port (build-112).
   final Duration trialSettle;
+  final Future<HappDirectProbe?> Function(List<String> urls, {Duration timeout})? _directProbe;
 
   /// The server in use probed through the local proxy port (the apps' real path), beside the core's
   /// API on every probe (build-112): true it answered, false not, null can not tell.
@@ -648,7 +651,7 @@ class HappFailoverRuntime with InfraLogger {
           ref.read(sharedPreferencesProvider).valueOrNull,
           HappNotifyType.vpnProblem,
           isRu: isRu,
-          ru: ('Нет интернета', 'VPN включён, но интернет не отвечает и без VPN. Сервер не меняю'),
+          ru: ('Нет интернета', 'Не ответили ни сервер, ни сайты напрямую (ya.ru, vk.com), ни другие серверы. Сервер не меняю — проверю снова через 30 с'),
           en: ('No internet', 'The VPN is on, but the internet does not answer without it either. The server stays'),
         ),
       );
@@ -775,29 +778,45 @@ class HappFailoverRuntime with InfraLogger {
     }
   }
 
-  Future<bool> _directWorks() async {
-    // both at once, 3 s each (build-110): the first that answers settles it
-    Future<bool> one(String url) async {
-      try {
-        // the core's own direct way out: protected from the tunnel, so it works even with
-        // «Блокировать соединения без VPN» on (the app itself is cut off then)
-        return await api.delay(happCoreDirectTag, url: url, timeout: happCandidateTimeout) != null;
-      } on HappClashUnavailable {
-        return _directFromApp(url);
-      }
+  /// Build-112: the internet without the VPN, every way at once; the first «yes» settles it:
+  /// the core's own direct way out (protected from the tunnel, works with «Блокировать соединения
+  /// без VPN»), and the phone's own networks asked directly by Android (bound to them, never
+  /// through the tunnel) — sites reachable from Russia first. Before, two URLs through the core only
+  /// within 3 s: one of them Google's, throttled on Russian mobile networks, so «нет интернета»
+  /// came up while the internet was fine and the switch never happened.
+  Future<({bool ok, String detail})> _directWorks() async {
+    final done = Completer<({bool ok, String detail})>();
+    final tries = <Future<void>>[];
+    void yes(String how) {
+      if (!done.isCompleted) done.complete((ok: true, detail: how));
     }
 
-    final done = Completer<bool>();
-    var left = 2;
-    for (final url in [testUrl, 'https://ya.ru']) {
-      unawaited(
-        one(url).catchError((Object _) => false).then((ok) {
-          left--;
-          if (ok && !done.isCompleted) done.complete(true);
-          if (left == 0 && !done.isCompleted) done.complete(false);
-        }),
-      );
+    for (final url in happDirectUrls(testUrl)) {
+      tries.add(() async {
+        try {
+          if (await api.delay(happCoreDirectTag, url: url, timeout: happDirectTimeout) != null) yes('core direct $url');
+        } on HappClashUnavailable {
+          if (await _directFromApp(url)) yes('app $url');
+        } catch (_) {}
+      }());
     }
+    tries.add(() async {
+      try {
+        final r = await (_directProbe ?? HappPlatform.directProbe)(happDirectUrls(testUrl), timeout: happDirectTimeout);
+        if (r == null) return;
+        if (r.ok) {
+          yes('phone network ${r.detail}');
+        } else if (r.validated) {
+          // Android itself checked the network and found the internet there
+          yes('Android validated the network (${r.networks})');
+        }
+      } catch (_) {}
+    }());
+    unawaited(
+      Future.wait(tries).then((_) {
+        if (!done.isCompleted) done.complete((ok: false, detail: 'no direct answer (${tries.length} ways)'));
+      }),
+    );
     return done.future;
   }
 
@@ -823,15 +842,40 @@ class HappFailoverRuntime with InfraLogger {
     final token = _enter();
     final epoch = _epoch;
     var ok = false;
+    var detail = '';
+    var serversAnswer = <String>[];
     try {
-      ok = await _directWorks();
+      final r = await _directWorks();
+      ok = r.ok;
+      detail = r.detail;
+      if (!ok && !_disposed && epoch == _epoch) {
+        // build-112: the direct check is never the last word — when other servers answer through
+        // the core, the internet is there and the server in use is what failed
+        serversAnswer = await _anyServerAnswers();
+      }
     } catch (e, st) {
       loggy.warning('failover: direct check failed', e, st);
     }
     _leave(token);
     if (_disposed || epoch != _epoch) return;
-    loggy.info('failover: [${machine.current}] does not answer; the internet without VPN ${ok ? 'works' : 'does not work either'}');
-    _apply(machine.onDirect(ok: ok, now: DateTime.now()));
+    final decision = happDirectDecision(directOk: ok, serversAnswering: serversAnswer.length);
+    _log(
+      '[${machine.current}] does not answer; internet without VPN: ${ok ? 'works ($detail)' : 'no answer ($detail)'}'
+      '${ok ? '' : '; other servers answering: ${serversAnswer.length}${serversAnswer.isEmpty ? '' : ' (${serversAnswer.take(3).map(happCleanName).join(', ')})'}'}'
+      ' → ${decision ? 'switching' : 'no internet, the server stays'}',
+    );
+    if (!ok && decision) {
+      _note((
+        ru: 'Интернет напрямую не ответил, но другие серверы отвечают — переключаю',
+        en: 'The direct check got no answer, but other servers do — switching',
+      ));
+    } else if (!decision) {
+      _note((
+        ru: 'Нет интернета: не ответили ни сервер, ни сайты напрямую, ни другие серверы — сервер не меняю',
+        en: 'No internet: neither the server, the sites directly nor other servers answered — the server stays',
+      ));
+    }
+    _apply(machine.onDirect(ok: decision, now: DateTime.now()));
   }
 
   Future<void> _pickReplacement() async {
@@ -1091,6 +1135,29 @@ class HappFailoverRuntime with InfraLogger {
     return null;
   }
 
+  /// Build-112: up to six other servers through the core, the ones the list shows alive first; the
+  /// ones that answered.
+  Future<List<String>> _anyServerAnswers() async {
+    final group = _group;
+    final current = machine.current;
+    if (group == null) return const [];
+    final now = DateTime.now();
+    final measures = _rowMeasures(group, now);
+    final tags = [
+      for (final p in group.items)
+        if (!p.isGroup && p.isVisible && p.tag != current) p.tag,
+    ];
+    final alive = happAliveByRows({for (final t in tags) t: measures[t]});
+    final order = [...alive, ...tags.where((t) => !alive.contains(t))].take(6).toList();
+    final probed = await _probeMany(order);
+    final ok = [
+      for (final e in probed.entries)
+        if ((e.value ?? 0) > 0) e.key,
+    ];
+    if (ok.isNotEmpty) warm.update(probed, DateTime.now());
+    return ok;
+  }
+
   /// A probe of each of [tags], six at a time.
   Future<Map<String, int?>> _probeMany(List<String> tags) async {
     final out = <String, int?>{};
@@ -1155,6 +1222,22 @@ Duration happProbeTimeout(int fails) => fails > 0 ? const Duration(seconds: 3) :
 /// A candidate's re-test right before the switch, and each background probe (build-112: 5 s; 3 s
 /// cut off Hysteria2/gRPC servers whose first handshake is slow).
 const happCandidateTimeout = Duration(seconds: 5);
+
+/// Build-112: the sites the direct check asks (any answer is enough): reachable from Russia on
+/// mobile networks first, the user's test URL last.
+List<String> happDirectUrls(String testUrl) => [
+  'https://ya.ru',
+  'https://vk.com',
+  'https://www.gosuslugi.ru',
+  if (!['https://ya.ru', 'https://vk.com', 'https://www.gosuslugi.ru'].contains(testUrl)) testUrl,
+];
+
+/// One direct request (build-112: 5 s; 3 s was too short on a loaded mobile network).
+const happDirectTimeout = Duration(seconds: 5);
+
+/// Build-112: whether the failover switches after the server in use failed: the internet without
+/// the VPN answered, or — whatever the direct check said — other servers answer through the core.
+bool happDirectDecision({required bool directOk, required int serversAnswering}) => directOk || serversAnswering > 0;
 
 /// Candidates tried by switching to them when the core's API confirms none (build-112).
 const happTrialMax = 4;

@@ -253,12 +253,13 @@ void main() {
       );
     });
 
-    test('pools: blocked kept for hours, Gemini-OK for less than an hour', () {
+    // build-113: both lifetimes short (Google re-places addresses): ok 20 min, blocked 30 min
+    test('pools: blocked kept 30 minutes, Gemini-OK 20 minutes', () {
       final c = cache({
-        'a': _r(HappGeminiVerdict.ok, 50, now.subtract(const Duration(minutes: 30))),
-        'b': _r(HappGeminiVerdict.ok, 50, now.subtract(const Duration(hours: 2))),
-        'c': _r(HappGeminiVerdict.blocked, 50, now.subtract(const Duration(hours: 3))),
-        'd': _r(HappGeminiVerdict.blocked, 50, now.subtract(const Duration(hours: 7))),
+        'a': _r(HappGeminiVerdict.ok, 50, now.subtract(const Duration(minutes: 15))),
+        'b': _r(HappGeminiVerdict.ok, 50, now.subtract(const Duration(minutes: 25))),
+        'c': _r(HappGeminiVerdict.blocked, 50, now.subtract(const Duration(minutes: 25))),
+        'd': _r(HappGeminiVerdict.blocked, 50, now.subtract(const Duration(minutes: 40))),
         'e': _r(HappGeminiVerdict.noAnswer, -1, now),
       });
       final pools = happGeminiPools(c, 'p', ['a', 'b', 'c', 'd', 'e', 'f'], now);

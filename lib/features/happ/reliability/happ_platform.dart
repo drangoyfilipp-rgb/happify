@@ -51,6 +51,19 @@ abstract final class HappPlatform {
     }
   }
 
+  /// Build-112: the internet WITHOUT the VPN, asked on the phone's own networks (bound to them, so
+  /// the request never enters the tunnel). Null off Android or when it could not be asked.
+  static Future<HappDirectProbe?> directProbe(List<String> urls, {Duration timeout = const Duration(seconds: 4)}) async {
+    final r = await _call<Map<Object?, Object?>>('direct_probe', {'urls': urls, 'timeout_ms': timeout.inMilliseconds});
+    if (r == null) return null;
+    return (
+      ok: r['ok'] == true,
+      validated: r['validated'] == true,
+      networks: (r['networks'] as num?)?.toInt() ?? 0,
+      detail: r['detail']?.toString() ?? '',
+    );
+  }
+
   /// Whether the screen is on now (true off Android).
   static Future<bool> isScreenOn() async => await _call<bool>('screen_on') ?? true;
 
@@ -109,3 +122,7 @@ abstract final class HappPlatform {
     }
   }
 }
+
+/// What [HappPlatform.directProbe] found: [ok] a site answered, [validated] Android itself validated
+/// one of the phone's own networks, how many [networks] there are, [detail] what answered.
+typedef HappDirectProbe = ({bool ok, bool validated, int networks, String detail});
