@@ -104,12 +104,14 @@ void main() {
       );
       final now = t.add(const Duration(seconds: 1));
       expect(happLiveSortWait(now: now, lastAt: t, tapAt: now, testing: false), happTapHold);
-      expect(happLiveSortWait(now: now, lastAt: t, tapAt: now, testing: true), Duration.zero);
+      expect(happLiveSortWait(now: now, lastAt: t, tapAt: now, testing: true), happTapHold);
       expect(happLiveSortWait(now: t.add(const Duration(milliseconds: 100)), lastAt: t, tapAt: null, testing: false), const Duration(milliseconds: 200));
     });
 
-    test('a running test (ping or Gemini) still moves the rows every 300 ms, a tap or not', () {
-      expect(happLiveSortDue(sameKey: true, testing: true, wasTesting: true, lastAt: t, now: t.add(happLiveSortEvery), held: true), isTrue);
+    test('a running test and its last result cannot move a row under a finger', () {
+      expect(happLiveSortDue(sameKey: true, testing: true, wasTesting: true, lastAt: t, now: t.add(happLiveSortEvery), held: true), isFalse);
+      expect(happLiveSortDue(sameKey: true, testing: false, wasTesting: true, lastAt: t, now: t.add(happLiveSortEvery), held: true), isFalse);
+      expect(happLiveSortDue(sameKey: true, testing: true, wasTesting: true, lastAt: t, now: t.add(happLiveSortEvery)), isTrue);
     });
   });
 
@@ -176,7 +178,7 @@ void main() {
   });
 
   group('what the phone itself gives away', () {
-    test('Google\'s apps outside the tunnel: a problem', () {
+    test("Google's apps outside the tunnel: a problem", () {
       final f = happGeminiPhoneFindings(_report(apps: [_app('com.google.android.apps.bard'), _app('com.google.android.gms', inTunnel: false)]));
       expect(f.where((x) => x.level == HappFindingLevel.problem && x.ru.contains('мимо VPN')), isNotEmpty);
     });
@@ -211,7 +213,7 @@ void main() {
       expect(happGeminiPhoneFindings(_report()).where((x) => x.level == HappFindingLevel.problem), isEmpty);
     });
 
-    test('the report is read from the channel\'s map', () {
+    test("the report is read from the channel's map", () {
       final r = happPhoneReportOf({
         'sdk': 31,
         'connected_routing': true,

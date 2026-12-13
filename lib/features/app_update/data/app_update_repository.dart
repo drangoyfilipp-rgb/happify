@@ -3,8 +3,8 @@ import 'package:hiddify/core/http_client/dio_http_client.dart';
 import 'package:hiddify/core/model/environment.dart';
 import 'package:hiddify/core/utils/exception_handler.dart';
 import 'package:hiddify/features/app_update/model/app_update_failure.dart';
-import 'package:hiddify/features/happ/happ_self_update.dart';
 import 'package:hiddify/features/app_update/model/remote_version_entity.dart';
+import 'package:hiddify/features/happ/happ_self_update.dart';
 import 'package:hiddify/utils/utils.dart';
 
 abstract interface class AppUpdateRepository {

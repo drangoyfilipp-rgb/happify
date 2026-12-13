@@ -8,9 +8,9 @@ import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/features/auto_start/notifier/auto_start_notifier.dart';
 import 'package:hiddify/features/common/general_pref_tiles.dart';
+import 'package:hiddify/features/happ/happify_extras.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/happ/happify_tiles.dart';
-import 'package:hiddify/features/happ/happify_extras.dart';
 import 'package:hiddify/features/happ/happify_ui_layout.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/features/settings/widget/preference_tile.dart';
@@ -104,7 +104,7 @@ class GeneralPage extends HookConsumerWidget {
             title: t.pages.settings.general.connectionTestUrl,
             icon: Icons.link_rounded,
           ),
-          const HappifyHint('Адрес, к которому идёт запрос через каждый сервер, чтобы померить пинг. Нужен быстрый и пустой ответ: generate_204 от Google подходит лучше всего.', 'The address each server is asked for to measure the ping. It needs a fast, empty answer: Google\'s generate_204 fits best.'),
+          const HappifyHint('Адрес, к которому идёт запрос через каждый сервер, чтобы померить пинг. Нужен быстрый и пустой ответ: generate_204 от Google подходит лучше всего.', "The address each server is asked for to measure the ping. It needs a fast, empty answer: Google's generate_204 fits best."),
           ListTile(
             title: Text(t.pages.settings.general.urlTestInterval),
             subtitle: Text(ref.watch(ConfigOptions.urlTestInterval).toApproximateTime(isRelativeToNow: false)),

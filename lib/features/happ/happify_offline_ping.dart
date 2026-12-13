@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
@@ -54,7 +53,10 @@ void _setPending(ProviderContainer ref, String profileId, Map<String, int?>? tag
 void _done(ProviderContainer ref, String profileId, Iterable<String> tags) {
   final current = ref.read(happPingPending)[profileId];
   if (current == null) return;
-  final left = {...current}..removeWhere((k, _) => tags.contains(k));
+  final left = {...current};
+  for (final tag in tags) {
+    left.remove(tag);
+  }
   _setPending(ref, profileId, left);
 }
 
@@ -156,6 +158,7 @@ Future<void> _offline(BuildContext context, ProviderContainer ref, ProfileEntity
   final tags = {for (final s in servers) s.tag};
   _setPending(ref, profile.id, {for (final t in tags) t: null});
   Map<String, int>? results;
+  final batch = prefs == null ? null : HappPingBuffer(prefs, profile.id);
   try {
     results = await core.offlineUrlTest(
       path: ref.read(profilePathResolverProvider).file(profile.id).path,
@@ -165,19 +168,19 @@ Future<void> _offline(BuildContext context, ProviderContainer ref, ProfileEntity
       restoreOptions: restore,
       budget: happPingBudget(ref.read(happTrafficSavingProvider)),
       onDelays: (fresh) {
-        if (prefs != null) {
-          final merged = {...happReadPingCache(prefs, profile.id), ...fresh};
-          unawaited(prefs.setString(happPingCacheKey(profile.id), jsonEncode(merged)));
-          ref.read(happPingCacheRevision.notifier).state++;
+        if (batch != null) {
+          batch.add(fresh);
+          batch.onFlush ??= () => ref.read(happPingCacheRevision(profile.id).notifier).state++;
         }
         _done(ref, profile.id, fresh.keys);
       },
     );
   } finally {
+    batch?.flush();
     _setPending(ref, profile.id, null);
   }
   // not when it was called off because the user is connecting
-  if (results == null && ref.read(connectionNotifierProvider).valueOrNull is Disconnected) {
+  if (context.mounted && results == null && ref.read(connectionNotifierProvider).valueOrNull is Disconnected) {
     _snack(context, 'Не удалось проверить пинг. Попробуйте подключиться', 'Could not test the ping. Try connecting');
   }
 }
@@ -222,10 +225,7 @@ Future<void> happPingLive(ProviderContainer ref, String profileId) async {
           p.tag,
     ];
     // a row no longer in the list: nothing will come for it
-    final gone = [
-      for (final t in started.keys)
-        if (!group.items.any((e) => e.tag == t)) t,
-    ];
+    final gone = happGoneTags(started.keys, group.items.map((p) => p.tag));
     _done(ref, profileId, [...done, ...gone]);
   }
 

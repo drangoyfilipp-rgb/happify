@@ -260,7 +260,7 @@ class HappFailoverMachine {
     this.current = current;
     this.currentIsGroup = currentIsGroup;
     this.preferred = preferred ?? current;
-    this.preferredIsGroup = preferredIsGroup ?? (this.preferred == current ? currentIsGroup : false);
+    this.preferredIsGroup = preferredIsGroup ?? (this.preferred == current && currentIsGroup);
     fails = 0;
     preferredOk = 0;
     autoSince = this.preferred == current ? null : DateTime.fromMillisecondsSinceEpoch(0);

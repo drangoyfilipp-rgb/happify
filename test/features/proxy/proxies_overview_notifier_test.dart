@@ -136,7 +136,7 @@ void main() {
     expect(container.read(proxiesOverviewNotifierProvider).requireValue!.selected, 'a');
   });
 
-  testWidgets('a tap is the user\'s pick: a signal, nothing read or written by itself', (tester) async {
+  testWidgets("a tap is the user's pick: a signal, nothing read or written by itself", (tester) async {
     await open(tester);
     await stream(tester, [proxy('a', 300), proxy('b', 100)]);
     final picks = <HappUserPick?>[];

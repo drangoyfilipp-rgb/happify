@@ -1,12 +1,13 @@
 import 'dart:convert';
 
 import 'package:dartx/dartx.dart';
-import 'package:hiddify/features/happ/happ_sub_update.dart';
-import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
+import 'package:hiddify/features/happ/happ_sub_update.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/profile_notifier.dart';
@@ -61,16 +62,24 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
   NeatPeriodicTaskScheduler? _scheduler;
   bool _forceNextRun = false;
   bool _catchUpNextRun = false;
+  bool _openNextRun = false;
   DateTime? _lastCatchUp;
+  DateTime? _lastOpen;
 
   /// Happify: the app came back (or the VPN started) after a while: every subscription whose own
   /// interval has passed is updated now, in the background, instead of waiting for the next 15-min
   /// tick, which never came while Android kept the app asleep. Not forced: a subscription that is
   /// not due is left alone, and nothing is reported. At most once a minute.
-  Future<void> catchUp() async {
+  Future<void> catchUp({bool opened = false}) async {
     final now = DateTime.now();
     final last = _lastCatchUp;
-    if (last != null && now.difference(last) < const Duration(minutes: 1)) return;
+    if (!opened && last != null && now.difference(last) < const Duration(minutes: 1)) return;
+    if (opened) {
+      final previous = _lastOpen;
+      if (previous != null && now.difference(previous) < const Duration(minutes: 1)) return;
+      _lastOpen = now;
+      _openNextRun = true;
+    }
     _lastCatchUp = now;
     loggy.debug("catching up on due updates");
     _catchUpNextRun = true;
@@ -107,6 +116,14 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
 
   @visibleForTesting
   Future<void> updateProfiles() async {
+    do {
+      await _updateOnce();
+    } while (_catchUpNextRun || _forceNextRun);
+  }
+
+  Future<void> _updateOnce() async {
+    final opened = _openNextRun;
+    _openNextRun = false;
     var force = false;
     if (_forceNextRun) {
       force = true;
@@ -156,9 +173,17 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
         }
         final ownInterval = profile.options?.updateInterval;
         // Happify: «Экономия трафика» updates on its own far less often
-        final updateInterval = ownInterval != null && !force && saving ? happSavingUpdateInterval(ownInterval) : ownInterval;
-        final shouldUpdate =
-            force || happProfileUpdateDue(interval: updateInterval, lastUpdate: profile.lastUpdate, now: DateTime.now());
+        final updateInterval = happEffectiveUpdateEvery(
+          ownInterval, saving: saving, stretch: happSavingUpdateInterval,
+        );
+        final shouldUpdate = force || happDueOnWake(
+          active: profile.active,
+          updateOnOpen: opened && ref.read(HappifyPrefs.updateOnOpen),
+          saving: saving,
+          interval: updateInterval,
+          lastUpdate: profile.lastUpdate,
+          now: now,
+        );
         if (!shouldUpdate) {
           loggy.debug(
             "skipping profile [${profile.id}] update. last successful update: [${profile.lastUpdate}] - interval: [${profile.options?.updateInterval}]",
@@ -167,6 +192,8 @@ class ForegroundProfilesUpdateNotifier extends _$ForegroundProfilesUpdateNotifie
         return shouldUpdate;
       }).toList();
 
+      final activeIndex = toUpdate.indexWhere((profile) => profile.active);
+      if (activeIndex > 0) toUpdate.insert(0, toUpdate.removeAt(activeIndex));
       var successCount = 0;
       final failedNames = <String>[];
       // Sequential on purpose: validation and the active-profile reconnect share

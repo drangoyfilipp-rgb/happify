@@ -86,7 +86,7 @@ void main() {
       final sw = s.apply(s.m.onReplacement(chosen!.tag, now: s.now))!;
       expect(sw.switchTo, 'Стокгольм');
       expect(s.m.current, 'Стокгольм');
-      expect(s.m.preferred, 'Прага', reason: 'the user\'s choice is remembered, not overwritten');
+      expect(s.m.preferred, 'Прага', reason: "the user's choice is remembered, not overwritten");
       expect(sw.probeIn, isNotNull, reason: 'the new server is checked right away');
     });
 
@@ -241,7 +241,7 @@ void main() {
       expect(s.m.preferred, 'Стокгольм');
       expect(s.m.autoSince, isNull);
       s.wait(const Duration(minutes: 5));
-      expect(s.probe(true).probePreferred, isFalse, reason: 'already on the user\'s server');
+      expect(s.probe(true).probePreferred, isFalse, reason: "already on the user's server");
     });
 
     test('no server answers: red, checked again later, nothing switched', () {
@@ -362,7 +362,7 @@ void main() {
       expect(s.m.onTrouble(now: s.now), isNotNull, reason: 'events work again');
     });
 
-    test('a server the core selected by itself is in use, never the user\'s choice', () {
+    test("a server the core selected by itself is in use, never the user's choice", () {
       final s = Sim();
       s.m.start(current: 'Прага', currentIsGroup: false);
       final step = s.m.coreSelected('Хельсинки', isGroup: false, now: s.now)!;

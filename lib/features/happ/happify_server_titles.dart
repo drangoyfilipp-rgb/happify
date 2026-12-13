@@ -79,8 +79,8 @@ String happTransportDetail(Map<dynamic, dynamic> out) {
 }
 
 /// The title of each server, by tag. A name that occurs once stays as it is. A name that occurs
-/// more than once gets « | <protocol>»; when name and protocol still repeat, « | <protocol>
-/// <transport>». A name that already says its protocol is left alone.
+/// more than once gets « | `<protocol>`»; when name and protocol still repeat, « | `<protocol>`
+/// `<transport>`». A name that already says its protocol is left alone.
 Map<String, String> happServerTitles(Iterable<HappTitleInput> servers) {
   final list = servers.toList();
   String key(String name) => name.trim();

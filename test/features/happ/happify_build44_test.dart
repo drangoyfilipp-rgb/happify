@@ -272,7 +272,7 @@ void main() {
       return m;
     }
 
-    test('one blip on the user\'s server never switches', () {
+    test("one blip on the user's server never switches", () {
       final m = HappFailoverMachine();
       final now = DateTime(2026, 12, 3, 12);
       m.start(current: 'Прага', currentIsGroup: false);

@@ -35,7 +35,7 @@ void main() {
       expect(happComposeWhatsNew(releases, (from: 108, to: 109)), '');
     });
 
-    test('the update check keeps a release\'s notes for the dialog', () {
+    test("the update check keeps a release's notes for the dialog", () {
       happParseRelease({'tag_name': 'build-200', 'body': '## Что нового\n- X', 'assets': <Object>[]});
       expect(happCleanNotes(happReleaseNotes['build-200']!), '• X');
     });

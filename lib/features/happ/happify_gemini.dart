@@ -9,9 +9,9 @@ import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_home.dart';
 import 'package:hiddify/features/happ/happ_switch_guard.dart';
-import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/happ/happify_gemini_probe.dart';
 import 'package:hiddify/features/happ/happify_offline_ping.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
 import 'package:hiddify/features/happ/reliability/happ_user_pick.dart';
@@ -556,7 +556,7 @@ void happShowGeminiLegend(BuildContext context) {
             line(
               const HappGeminiMark(HappGeminiVerdict.ok),
               'Синий — вероятно, работает: Google без входа в аккаунт ответил через этот сервер, что Gemini доступен, и страна сервера есть в списке стран приложения Gemini (рядом — эта страна). Приложение со входом в аккаунт может решить иначе — тогда «Gemini не работает здесь» в режиме Gemini',
-              'Blue — probably works: signed out, Google answered through this server that Gemini is available, and the server\'s country is on the Gemini app\'s list (shown beside it). The signed-in app may decide otherwise — then «Gemini does not work here» in the Gemini mode',
+              "Blue — probably works: signed out, Google answered through this server that Gemini is available, and the server's country is on the Gemini app's list (shown beside it). The signed-in app may decide otherwise — then «Gemini does not work here» in the Gemini mode",
             ),
             line(
               const HappGeminiMark(HappGeminiVerdict.unknown),
@@ -571,7 +571,7 @@ void happShowGeminiLegend(BuildContext context) {
             line(
               const HappGeminiMark(HappGeminiVerdict.blocked),
               'Серый — Google ответил, что Gemini для этого сервера недоступен (рядом — страна, в которой Google его видит), или вы отметили «Gemini не работает здесь» (6 ч)',
-              'Grey — Google answered that Gemini is not available in the server\'s region',
+              "Grey — Google answered that Gemini is not available in the server's region",
             ),
             line(
               const HappGeminiMark(HappGeminiVerdict.noAnswer),

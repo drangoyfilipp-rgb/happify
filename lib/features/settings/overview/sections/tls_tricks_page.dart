@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/optional_range.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/features/settings/widget/preference_tile.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -29,7 +29,7 @@ class TlsTricksPage extends HookConsumerWidget {
         children: [
           SwitchListTile.adaptive(
             title: Text(t.pages.settings.tlsTricks.enable),
-            subtitle: Text(hr(context, 'Режет начало защищённого соединения на кусочки, чтобы фильтр провайдера (DPI) не узнал, к какому серверу ты подключаешься. Включай, только если серверы перестали подключаться. Подключение станет чуть медленнее.', 'Splits the start of the secure connection into pieces so the provider\'s filter (DPI) can\'t tell which server you reach. Turn it on only if servers stop connecting. Connecting gets a bit slower.')),
+            subtitle: Text(hr(context, 'Режет начало защищённого соединения на кусочки, чтобы фильтр провайдера (DPI) не узнал, к какому серверу ты подключаешься. Включай, только если серверы перестали подключаться. Подключение станет чуть медленнее.', "Splits the start of the secure connection into pieces so the provider's filter (DPI) can't tell which server you reach. Turn it on only if servers stop connecting. Connecting gets a bit slower.")),
             value: ref.watch(ConfigOptions.enableTlsFragment),
             secondary: const Icon(Icons.content_cut_rounded),
             onChanged: ref.read(ConfigOptions.enableTlsFragment.notifier).update,
@@ -75,7 +75,7 @@ class TlsTricksPage extends HookConsumerWidget {
           ),
           SwitchListTile.adaptive(
             title: Text(t.pages.settings.tlsTricks.padding.enable),
-            subtitle: Text(hr(context, 'Добавляет случайные байты к началу соединения, чтобы его труднее было распознать.', 'Adds random bytes to the start of the connection so it\'s harder to recognize.')),
+            subtitle: Text(hr(context, 'Добавляет случайные байты к началу соединения, чтобы его труднее было распознать.', "Adds random bytes to the start of the connection so it's harder to recognize.")),
             value: ref.watch(ConfigOptions.enableTlsPadding),
             secondary: const Icon(Icons.expand_rounded),
             onChanged: canChangeOption ? ref.read(ConfigOptions.enableTlsPadding.notifier).update : null,

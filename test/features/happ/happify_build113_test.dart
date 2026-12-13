@@ -12,8 +12,8 @@ import 'package:hiddify/hiddifycore/generated/v2/config/route_rule.pb.dart';
 String fixture(String name) => File('test/fixtures/gemini/$name').readAsStringSync();
 
 void main() {
-  group('the exact Gemini check reads Google\'s own answer (fixtures)', () {
-    test('available: the flag on, Google\'s country read', () {
+  group("the exact Gemini check reads Google's own answer (fixtures)", () {
+    test("available: the flag on, Google's country read", () {
       final v = happGeminiJudgeExact(status: 200, body: fixture('available.html'));
       expect(v.verdict, HappGeminiExact.ok);
       expect(v.country, 'IE');
@@ -41,7 +41,7 @@ void main() {
       expect(happGeminiJudgeExact(status: 200, body: fixture('blocked_text.html')).verdict, HappGeminiExact.blocked);
     });
 
-    test('unknown: a 200 page without Google\'s answer is never OK (the build-105…112 false positive)', () {
+    test("unknown: a 200 page without Google's answer is never OK (the build-105…112 false positive)", () {
       final v = happGeminiJudgeExact(status: 200, body: fixture('unknown.html'));
       expect(v.verdict, HappGeminiExact.unknown);
       expect(happGeminiVerdictOf(v.verdict), isNot(HappGeminiVerdict.ok));
@@ -85,7 +85,7 @@ void main() {
     });
   });
 
-  group('the page is fetched over IPv4 through the proxy, like the phone\'s apps', () {
+  group("the page is fetched over IPv4 through the proxy, like the phone's apps", () {
     test('CONNECT goes to the IPv4 address with the proxy password; a refusal is no answer', () async {
       final server = await ServerSocket.bind('127.0.0.1', 0);
       final lines = <String>[];

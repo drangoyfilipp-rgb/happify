@@ -5,14 +5,19 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hiddify/core/app_info/app_info_provider.dart';
 import 'package:hiddify/core/preferences/general_preferences.dart';
+import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/features/app_update/notifier/app_update_notifier.dart';
-import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/happ/happ_ping_plan.dart';
+import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happ_whats_new.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
+import 'package:hiddify/features/happ/happify_offline_ping.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/happ/reliability/happ_bypass.dart';
 import 'package:hiddify/features/happ/reliability/happ_diagnostics.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_runtime.dart';
@@ -20,22 +25,19 @@ import 'package:hiddify/features/happ/reliability/happ_notifications.dart';
 import 'package:hiddify/features/happ/reliability/happ_platform.dart';
 import 'package:hiddify/features/happ/reliability/happ_profile_sort_state.dart';
 import 'package:hiddify/features/happ/reliability/happ_user_pick.dart';
-import 'package:hiddify/features/happ/happify_prefs.dart';
-import 'package:hiddify/features/happ/happify_traffic_saving.dart';
-import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
-import 'package:hiddify/features/profile/notifier/profile_notifier.dart';
 import 'package:hiddify/features/profile/notifier/profiles_update_notifier.dart';
 import 'package:hiddify/features/proxy/data/proxy_data_providers.dart';
+import 'package:hiddify/features/proxy/overview/proxies_overview_notifier.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 const _platform = MethodChannel('com.hiddify.app/platform');
 
 /// Updates every subscription that is due, in the background; never throws, never blocks the UI.
-Future<void> happCatchUpSubscriptions(WidgetRef ref) async {
+Future<void> happCatchUpSubscriptions(WidgetRef ref, {bool opened = false}) async {
   try {
     if (!ref.read(Preferences.introCompleted)) return;
-    await ref.read(foregroundProfilesUpdateNotifierProvider.notifier).catchUp();
+    await ref.read(foregroundProfilesUpdateNotifierProvider.notifier).catchUp(opened: opened);
   } catch (_) {
     // the next open or the 15-min tick tries again
   }
@@ -57,7 +59,7 @@ Future<({bool known, bool alwaysOn, bool lockdown})> killSwitchState() async {
 }
 
 /// What Happify does around the app's life, wrapping the app:
-/// - on open: updates the active subscription, then tests every ping, one after the other, so a
+/// - on open: updates due subscriptions, then tests one stale batch, so a
 ///   ping of the old list never shows over the new one;
 /// - "Keep VPN on": when the tunnel fails on its own, connects again, waiting longer each time.
 ///   A stop by the user (the button, the notification, the tile) is never undone.
@@ -67,7 +69,6 @@ class HappifyLifecycle extends HookConsumerWidget {
 
   final Widget child;
 
-  static const _updateEvery = Duration(minutes: 10);
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -129,31 +130,45 @@ class HappifyLifecycle extends HookConsumerWidget {
     final retryTimer = useRef<Timer?>(null);
     final lastPing = useRef<DateTime?>(null);
 
-    // a ping tests every server: once in 2 minutes is enough, however often the app is reopened
+    final offset = useRef(0);
     Future<void> ping() async {
+      if (!context.mounted || !happInForeground || !ref.read(HappifyPrefs.pingOnOpen) ||
+          ref.read(happTrafficSavingProvider) || !ref.read(serviceRunningProvider) || HappSwitchActivity.busy) {
+        return;
+      }
       pingPending.value = false;
       final last = lastPing.value;
-      if (last != null && DateTime.now().difference(last) < const Duration(minutes: 2)) return;
-      lastPing.value = DateTime.now();
-      await ref.read(proxyRepositoryProvider).urlTest('select').run();
+      final now = DateTime.now();
+      if (last != null && now.difference(last) < const Duration(minutes: 2)) return;
+      final id = ref.read(activeProfileProvider).valueOrNull?.id;
+      if (id == null || ref.read(happPingPending).containsKey(id)) return;
+      final group = ref.read(proxiesOverviewNotifierProvider).valueOrNull;
+      if (group == null || group.items.isEmpty) {
+        pingPending.value = true;
+        return;
+      }
+      final tags = happResumePing([
+        for (final p in group.items)
+          (tag: p.tag, isGroup: p.isGroup, visible: p.isVisible, delay: p.urlTestDelay,
+           testedAt: p.hasUrlTestTime() ? p.urlTestTime.toDateTime() : null),
+      ], now, offset: offset.value);
+      if (tags.isEmpty) return;
+      lastPing.value = now;
+      offset.value += tags.length;
+      final repo = ref.read(proxyRepositoryProvider);
+      await Future.wait([for (final tag in tags) repo.urlTest(tag).run()]);
     }
+    ref.listen(proxiesOverviewNotifierProvider.select((g) => g.valueOrNull?.items.isNotEmpty ?? false), (_, ready) {
+      if (ready && pingPending.value && !busy.value) unawaited(ping());
+    });
 
     Future<void> onOpen() async {
-      if (busy.value || !ref.read(Preferences.introCompleted)) return;
+      if (busy.value || !happInForeground || !ref.read(Preferences.introCompleted)) return;
       busy.value = true;
       try {
-        final profile = await ref.read(activeProfileProvider.future);
-        // saving traffic: the subscription is updated on open far less often, and nothing is pinged
+        await happCatchUpSubscriptions(ref, opened: true);
+        if (!context.mounted) return;
         final saving = ref.read(happTrafficSavingProvider);
-        final every = saving ? const Duration(hours: 6) : _updateEvery;
-        if (ref.read(HappifyPrefs.updateOnOpen) &&
-            profile is RemoteProfileEntity &&
-            DateTime.now().difference(profile.lastUpdate) > every) {
-          await ref.read(updateProfileNotifierProvider(profile.id).notifier).updateProfile(profile, isBulk: true);
-          lastPing.value = null; // the new list is tested at once
-          // an update of the active profile reconnects: the ping waits for the new list
-          await Future<void>.delayed(const Duration(seconds: 3));
-        }
         if (ref.read(HappifyPrefs.pingOnOpen) && !saving) {
           if (ref.read(serviceRunningProvider)) {
             await ping();
@@ -167,9 +182,6 @@ class HappifyLifecycle extends HookConsumerWidget {
       } finally {
         busy.value = false;
       }
-      // every other subscription whose interval passed while the app slept, in the background
-      // (after the active one: the core is not asked to validate two configs at once)
-      unawaited(happCatchUpSubscriptions(ref));
     }
 
     // «Проверять обновления»: a newer Happify build, at most every 6 hours (checkOnStart throttles)

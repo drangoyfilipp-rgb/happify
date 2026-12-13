@@ -72,7 +72,7 @@ abstract class HappifyPrefs {
 const happGeminiModeKey = 'happify_gmode';
 
 /// What removed features left in the preferences: the per-subscription results of the old AI
-/// service check ("happify_gemini_<profile id>"). Dropped at start; nothing reads them any more.
+/// service check ("happify_gemini_`<profile id>`"). Dropped at start; nothing reads them any more.
 /// The keys of today's features never start so ([happGeminiModeKey], «happify_gem_results»).
 Future<void> happRemoveObsoletePrefs(SharedPreferences prefs) async {
   for (final key in prefs.getKeys().toList()) {

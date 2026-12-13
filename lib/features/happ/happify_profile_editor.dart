@@ -24,7 +24,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 // it — the name, the subscription link, the message under the card, auto-update — and deleting it.
 
 /// The message the user wrote for a profile, which wins over the subscription's own text and
-/// outlives its updates: "happify_announce_<profile id>"; an empty string hides the row.
+/// outlives its updates: "happify_announce_`<profile id>`"; an empty string hides the row.
 String happAnnounceKey(String profileId) => 'happify_announce_$profileId';
 
 /// Bumped when a message above is saved, so the cards read it again.
@@ -236,7 +236,6 @@ class _ProfileEditor extends HookConsumerWidget {
             TextField(
               controller: name,
               textInputAction: TextInputAction.next,
-              maxLines: 1,
               onChanged: (_) => nameError.value = null,
               decoration: InputDecoration(
                 labelText: hr(context, 'Название', 'Name'),
@@ -250,7 +249,6 @@ class _ProfileEditor extends HookConsumerWidget {
                 controller: url,
                 keyboardType: TextInputType.url,
                 autocorrect: false,
-                maxLines: 1,
                 onChanged: (_) => urlError.value = null,
                 decoration: InputDecoration(
                   labelText: hr(context, 'Ссылка на подписку', 'Subscription link'),

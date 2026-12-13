@@ -64,7 +64,7 @@ class NewVersionDialog extends HookConsumerWidget with PresLogger {
             // «Что нового» of this build, from its release (written by CI)
             if (happCleanNotes(happReleaseNotes[newVersion.releaseTag] ?? '') case final notes when notes.isNotEmpty) ...[
               const Gap(12),
-              Text(hr(context, 'Что нового', 'What\'s new'), style: theme.textTheme.titleSmall),
+              Text(hr(context, 'Что нового', "What's new"), style: theme.textTheme.titleSmall),
               const Gap(4),
               ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 220),

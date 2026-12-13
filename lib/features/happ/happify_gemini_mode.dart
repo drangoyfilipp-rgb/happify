@@ -9,13 +9,14 @@ import 'package:hiddify/core/router/go_router/go_router_notifier.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_home.dart';
-import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happ_server_health.dart';
+import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_phone.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_machine.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_runtime.dart';
@@ -298,11 +299,9 @@ class HappGeminiWatchdog with InfraLogger {
   final String profileId;
   final watch = HappGeminiWatch();
   Timer? _timer;
-  Timer? _network;
   bool _disposed = false;
   bool _busy = false;
   int _epoch = 0;
-  bool? _mobile;
   String? _lastServer;
 
   /// The tag this watchdog is about to pick through changeProxy: its own pick, not the user's.
@@ -343,13 +342,9 @@ class HappGeminiWatchdog with InfraLogger {
     _subs.add(HappPlatform.screen.listen((on) {
       if (on) _trigger(stale: watch.interval);
     }));
-    // Wi-Fi ⇄ mobile data: a cheap local question once a minute, no traffic
-    _network = Timer.periodic(const Duration(minutes: 1), (_) async {
-      final mobile = await HappPlatform.onMobileData();
-      if (_disposed) return;
-      if (_mobile != null && mobile != _mobile) _trigger();
-      _mobile = mobile;
-    });
+    _listeners.add(ref.listen<AsyncValue<bool>>(happOnMobileDataProvider, (before, after) {
+      if (before?.hasValue == true && after.hasValue && before?.valueOrNull != after.valueOrNull) _trigger();
+    }));
     final entered = ref.read(happGeminiModeEnteredAt);
     final entering = entered != null && DateTime.now().difference(entered) < const Duration(minutes: 1);
     if (entering) ref.read(happGeminiModeEnteredAt.notifier).state = null;
@@ -359,7 +354,6 @@ class HappGeminiWatchdog with InfraLogger {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
-    _network?.cancel();
     for (final s in _subs) {
       unawaited(s.cancel());
     }
@@ -399,7 +393,7 @@ class HappGeminiWatchdog with InfraLogger {
     }
     // build-114: screen off — nobody opens Gemini now; no page fetch (~150 KB) every 7 minutes in a
     // pocket. The screen coming on checks at once when the last check is older than the interval.
-    if (!entering && !await HappPlatform.isScreenOn()) {
+    if (!happInForeground || (!entering && !await HappPlatform.isScreenOn())) {
       _schedule(watch.interval);
       return;
     }
@@ -503,8 +497,11 @@ Future<String?> _switchToBest(
 }) async {
   bool connected() => ref.read(serviceRunningProvider) && ref.read(activeProfileProvider).valueOrNull?.id == profileId;
   // build-114: a server the user picks by hand meanwhile ends the search where it is — theirs stays
+  final gate = ref.read(happSelectorProvider);
+  if (gate.picking) return null;
+  final ticket = gate.revision;
   final pickAtStart = ref.read(happUserPickProvider);
-  bool userPicked() => !identical(ref.read(happUserPickProvider), pickAtStart);
+  bool userPicked() => gate.revision != ticket || !identical(ref.read(happUserPickProvider), pickAtStart);
   bool live() => connected() && (epoch?.call() ?? true) && !userPicked();
   final group = ref.read(proxiesOverviewNotifierProvider).valueOrNull;
   if (group == null) return null;
@@ -522,6 +519,8 @@ Future<String?> _switchToBest(
     candidates = happGeminiCandidates(ref.read(happGeminiCache), profileId, tags, DateTime.now(), exclude: {if (from != null) from});
   }
   final repo = ref.read(proxyRepositoryProvider);
+  Future<bool> select(String tag) => gate.automatic(ticket, live,
+      () async => (await repo.selectProxy(group.tag, tag).run()).isRight());
   String? kept;
   String? tried;
   // build-112: the server in use is dead — the first candidate that answers at all is better than it
@@ -536,11 +535,7 @@ Future<String?> _switchToBest(
     final byUser = !(epoch?.call() ?? true) || userPicked();
     final stillTrial = ref.read(proxiesOverviewNotifierProvider).valueOrNull?.selected == tried;
     if (!byUser && stillTrial && tried != null && from != null && connected()) {
-      await happWithDeadline<bool>(
-        () async => (await repo.selectProxy(group.tag, from).run()).isRight(),
-        deadline: happSelectDeadline,
-        fallback: false,
-      );
+      await select(from);
     }
     return null;
   }
@@ -548,11 +543,7 @@ Future<String?> _switchToBest(
   for (final tag in candidates.take(HappGeminiModeConfig.maxTrials)) {
     if (!live()) return calledOff();
     final ok = await HappSwitchActivity.track(
-      () => happWithDeadline<bool>(
-        () async => (await repo.selectProxy(group.tag, tag).run()).isRight(),
-        deadline: happSelectDeadline,
-        fallback: false,
-      ),
+      () => select(tag),
     );
     if (!ok) {
       HappCheckLog.add('gemini', 'select [$tag] refused by the core');
@@ -585,11 +576,7 @@ Future<String?> _switchToBest(
     // no Gemini confirmed, but the old server is dead: a working connection first
     kept = aliveFallback;
     if (live()) {
-      await happWithDeadline<bool>(
-        () async => (await repo.selectProxy(group.tag, aliveFallback!).run()).isRight(),
-        deadline: happSelectDeadline,
-        fallback: false,
-      );
+      if (!await select(aliveFallback)) return calledOff();
     }
   }
   // the user picked a server (or the mode went off) while the last candidate was checked: theirs stays
@@ -601,7 +588,7 @@ Future<String?> _switchToBest(
   if (kept != null) {
     // the user's server now (last tap wins inside changeProxy)
     onPick?.call(kept);
-    await ref.read(proxiesOverviewNotifierProvider.notifier).changeProxy(group.tag, kept);
+    if (!await ref.read(proxiesOverviewNotifierProvider.notifier).changeProxy(group.tag, kept, requireReport: true)) return null;
     if (notify) {
       final name = happCleanName(kept);
       unawaited(
@@ -625,11 +612,7 @@ Future<String?> _switchToBest(
   }
   // nothing better: the server that was in use comes back (not a dead one: then the failover decides)
   if (tried != null && from != null && live() && !fromDead) {
-    await happWithDeadline<bool>(
-      () async => (await repo.selectProxy(group.tag, from).run()).isRight(),
-      deadline: happSelectDeadline,
-      fallback: false,
-    );
+    await select(from);
   }
   if (notify && live()) {
     unawaited(
@@ -707,6 +690,7 @@ Future<void> happGeminiConnectBest(BuildContext context, ProfileEntity profile, 
     } finally {
       serversSub.close();
     }
+    if (!context.mounted || off()) return;
     final best = happGeminiCandidates(ref.read(happGeminiCache), profile.id, [for (final s in servers) s.tag], DateTime.now());
     final pick = best.where((t) => happGeminiOf(ref.read(happGeminiCache), profile.id, t, DateTime.now())?.verdict == HappGeminiVerdict.ok).firstOrNull;
     if (pick == null) {

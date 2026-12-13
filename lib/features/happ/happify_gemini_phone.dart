@@ -101,7 +101,7 @@ List<HappFinding> happGeminiPhoneFindings(HappPhoneReport r, {bool modeOn = true
     out.add((
       level: HappFindingLevel.problem,
       ru: 'VPN подключён до включения режима Gemini — переподключите VPN, чтобы Google-приложения и IPv6 пошли по правилам режима',
-      en: 'The VPN was connected before the Gemini mode — reconnect it so Google\'s apps and IPv6 follow the mode\'s rules',
+      en: "The VPN was connected before the Gemini mode — reconnect it so Google's apps and IPv6 follow the mode's rules",
     ));
   }
   if (r.connected) {

@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/core/localization/translations.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/features/settings/widget/preference_tile.dart';
 import 'package:hiddify/singbox/model/singbox_config_enum.dart';
@@ -21,7 +21,7 @@ class DnsOptionsPage extends HookConsumerWidget {
             preferences: ref.watch(ConfigOptions.remoteDnsAddress.notifier),
             title: t.pages.settings.dns.remoteDns,
           ),
-          const HappifyHint('DNS для сайтов, которые идут через VPN. Запрос уходит через сервер, поэтому провайдер не видит, какие сайты ты открываешь.', 'DNS for the sites that go through the VPN. The query goes through the server, so the provider can\'t see which sites you open.'),
+          const HappifyHint('DNS для сайтов, которые идут через VPN. Запрос уходит через сервер, поэтому провайдер не видит, какие сайты ты открываешь.', "DNS for the sites that go through the VPN. The query goes through the server, so the provider can't see which sites you open."),
           ChoicePreferenceWidget(
             selected: ref.watch(ConfigOptions.remoteDnsDomainStrategy),
             preferences: ref.watch(ConfigOptions.remoteDnsDomainStrategy.notifier),

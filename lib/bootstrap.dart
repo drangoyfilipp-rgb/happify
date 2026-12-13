@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
 import 'package:flutter_native_splash/flutter_native_splash.dart';
-import 'package:hiddify/features/happ/reliability/happ_reliability_boot.dart';
 import 'package:hiddify/core/analytics/analytics_controller.dart';
 import 'package:hiddify/core/app_info/app_info_provider.dart';
 import 'package:hiddify/core/directories/directories_provider.dart';
@@ -19,8 +18,12 @@ import 'package:hiddify/features/app/widget/app.dart';
 import 'package:hiddify/features/auto_start/notifier/auto_start_notifier.dart';
 import 'package:hiddify/features/chain/model/chain_enum.dart';
 import 'package:hiddify/features/chain/notifier/chain_profile_notifier.dart';
-
+import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
+import 'package:hiddify/features/happ/happ_device.dart';
+import 'package:hiddify/features/happ/happ_sub_update.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/reliability/happ_reliability_boot.dart';
 import 'package:hiddify/features/log/data/log_data_providers.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
@@ -33,10 +36,6 @@ import 'package:hiddify/riverpod_observer.dart';
 import 'package:hiddify/utils/utils.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
-import 'package:hiddify/features/happ/happ_device.dart';
-import 'package:hiddify/features/happ/happ_sub.dart';
-import 'package:hiddify/features/happ/happify_prefs.dart';
-import 'package:hiddify/features/profile/model/profile_entity.dart' as happ_pe;
 
 Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env) async {
   if (!kIsWeb) {
@@ -163,30 +162,27 @@ Future<void> lazyBootstrap(WidgetsBinding widgetsBinding, Environment env) async
       await container.read(HappifyPrefs.lastClipboardOffer.notifier).update(clipHash(saved));
     }
   } catch (_) {}
-  // Happ: `subscription-autoconnect` connects when the app opens.
-  if (!kIsWeb && PlatformUtils.isAndroid) {
-    unawaited(
-      Future<void>.delayed(const Duration(seconds: 2), () async {
-        try {
-          final p = await container.read(activeProfileProvider.future);
-          final byHeader =
-              p is happ_pe.RemoteProfileEntity && HappSub.isOn(p.populatedHeaders?['subscription-autoconnect']);
-          // Happify: "Connect on app start" in the settings
-          final byUser = p != null && container.read(HappifyPrefs.autoConnectOnStart);
-          // the user's switch decides: a subscription can't connect by itself against it
-          if (byHeader && !byUser) Logger.bootstrap.debug("subscription asks to autoconnect, the user turned it off");
-          if (byUser) {
-            // a connection the app made for the user: "Keep VPN on" brings it back after a failure
-            await container.read(Preferences.startedByUser.notifier).update(true);
-            await container.read(connectionNotifierProvider.notifier).mayConnect();
-          }
-        } catch (e) {
-          Logger.bootstrap.warning("happ autoconnect failed", e);
+  if (!kIsWeb && PlatformUtils.isAndroid && container.read(HappifyPrefs.autoConnectOnStart)) {
+    unawaited(Future<void>(() async {
+      try {
+        final original = await container.read(activeProfileProvider.future);
+        if (original == null) return;
+        await container.read(connectionNotifierProvider.future).timeout(const Duration(seconds: 10));
+        bool ready() => happCanAutoStart(
+          initial: original.id, active: container.read(activeProfileProvider).valueOrNull?.id,
+          enabled: container.read(HappifyPrefs.autoConnectOnStart),
+          disconnected: container.read(connectionNotifierProvider).valueOrNull is Disconnected,
+        );
+        if (!ready()) return;
+        await container.read(Preferences.startedByUser.notifier).update(true);
+        if (ready() && container.read(Preferences.startedByUser)) {
+          await container.read(connectionNotifierProvider.notifier).mayConnect();
         }
-      }),
-    );
+      } catch (_) {
+        Logger.bootstrap.warning('Autoconnect not ready');
+      }
+    }));
   }
-  // SentryFlutter.s(DateTime.now().toUtc());
 }
 
 Future<T> _init<T>(String name, Future<T> Function() initializer, {int? timeout}) async {

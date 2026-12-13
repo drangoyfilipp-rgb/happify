@@ -151,10 +151,14 @@ class BoxService(
     private suspend fun startService() {
         try {
             status.postValue(Status.Starting)
-            Log.d(TAG, "starting service")
-            // the app's speedometer may have its test core up: it sees Starting, stops it and puts
-            // the real settings back
-            HappifyPingLock.awaitFree()
+            HappifyPingLock.startingService { startAfterPing() }
+        } catch (e: IllegalStateException) {
+            stopAndAlert(Alert.StartService, e.message)
+        }
+    }
+
+    private suspend fun startAfterPing() {
+        try {
             withContext(Dispatchers.Main) {
                 notification.show(activeProfileName, R.string.status_starting)
             }

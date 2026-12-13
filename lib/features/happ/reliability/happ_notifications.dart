@@ -138,12 +138,12 @@ class HappNotificationsPage extends ConsumerWidget {
       'Трафик заканчивается',
       'Когда осталось меньше 10% трафика подписки',
       'Traffic running out',
-      'When less than 10% of the subscription\'s traffic is left',
+      "When less than 10% of the subscription's traffic is left",
     ),
     HappNotifyType.vpnProblem => (
       'VPN не подключается / нет интернета',
       'Если VPN не смог подключиться или пропал интернет',
-      'VPN can\'t connect / no internet',
+      "VPN can't connect / no internet",
       'When the VPN could not connect or the internet is gone',
     ),
     HappNotifyType.serverSwitched => (
@@ -243,4 +243,3 @@ class MethodChannelOpener {
   const MethodChannelOpener();
   Future<void> open() => const MethodChannel('com.hiddify.app/platform').invokeMethod<bool>('open_notification_settings');
 }
-

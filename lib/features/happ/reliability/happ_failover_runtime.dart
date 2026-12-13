@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
@@ -9,12 +8,13 @@ import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_home.dart';
 import 'package:hiddify/features/happ/happ_server_health.dart';
+import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
-import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
+import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
 import 'package:hiddify/features/happ/reliability/happ_core_log_tap.dart';
@@ -203,7 +203,7 @@ final happFailoverRuntimeProvider = Provider<void>((ref) {
   // after this build: the runtime changes other providers, which no provider may do while it builds
   Future.microtask(runtime.start);
   // the app back in the foreground: a sign to look (build-110)
-  final resume = AppLifecycleListener(onResume: runtime.onResume);
+  final resume = AppLifecycleListener(onResume: runtime.onResume, onInactive: runtime._stopWarm);
   ref.onDispose(() {
     resume.dispose();
     runtime.dispose();
@@ -308,6 +308,7 @@ class HappFailoverRuntime with InfraLogger {
   Timer? _networkTimer;
   bool? _mobile;
   bool _warming = false;
+  int _warmOffset = 0;
 
   /// Asks whether the phone is on mobile data now (a network change is a reason to probe).
   final Future<bool> Function()? _onMobileData;
@@ -338,6 +339,11 @@ class HappFailoverRuntime with InfraLogger {
 
   /// Bumped when the user picks a server: a check that began before is dropped.
   int _epoch = 0;
+  late final _selector = ref.read(happSelectorProvider);
+  int _intent = 0;
+
+  bool _valid(int epoch) => !_disposed && epoch == _epoch && !_selector.picking && _intent == _selector.revision;
+
 
   /// For tests: whether a probe is scheduled.
   @visibleForTesting
@@ -357,7 +363,25 @@ class HappFailoverRuntime with InfraLogger {
 
   void start() {
     if (_disposed) return;
-    _listeners.add(ref.listen<bool>(happFailoverPref, (_, on) => machine.autoSwitch = on));
+    _intent = _selector.revision;
+    _listeners.add(ref.listen<bool>(happFailoverPref, (_, on) {
+      machine.autoSwitch = on;
+      if (!on) {
+        _stopWarm();
+        _stopSearch();
+        _preconfirmed = null;
+        if (_started) {
+          _epoch++;
+          _ourSwitch = null;
+          _ourSwitchUntil = null;
+          final group = _group;
+          if (group != null && group.selected.isNotEmpty && group.selected != machine.current) {
+            machine.coreSelected(group.selected, isGroup: _itemIsGroup(group, group.selected), now: DateTime.now());
+          }
+          _apply(machine.recover(after: machine.idleNext));
+        }
+      }
+    }));
     _listeners.add(
       ref.listen<AsyncValue<OutboundGroup?>>(
         proxiesOverviewNotifierProvider,
@@ -371,8 +395,15 @@ class HappFailoverRuntime with InfraLogger {
         if (pick != null) _onUserPick(pick);
       }),
     );
-    _subs.add((_screenEvents ?? HappPlatform.screen).listen((on) => _apply(machine.onScreen(on: on, now: DateTime.now()))));
-    _subs.add(HappCoreLogTap.failures.listen((e) => _onFailure(e.at, e.failure.host, e.failure.viaProxy)));
+    _subs.add((_screenEvents ?? HappPlatform.screen).listen((on) {
+      if (!on) _stopWarm();
+      _apply(machine.onScreen(on: on, now: DateTime.now()));
+    }));
+    _subs.add(HappCoreLogTap.failures.listen((e) {
+      final tag = e.failure.outboundTag;
+      if (_trialing || _selector.picking || (!machine.currentIsGroup && tag != null && tag != machine.current)) return;
+      _onFailure(e.at, e.failure.host, e.failure.viaProxy);
+    }));
     _subs.add(
       _nudges.stream.listen((why) {
         if (_disposed) return;
@@ -397,7 +428,13 @@ class HappFailoverRuntime with InfraLogger {
       if (!_disposed && machine.screenOn) unawaited(refreshWarm());
     });
     // Wi-Fi ⇄ mobile data: the route changed, the server in use is probed at once
-    _networkTimer = Timer.periodic(const Duration(seconds: 15), (_) => unawaited(_checkNetwork()));
+    if (_onMobileData != null) {
+      _networkTimer = Timer.periodic(const Duration(seconds: 15), (_) => unawaited(_checkNetwork()));
+    } else {
+      _listeners.add(ref.listen<AsyncValue<bool>>(happOnMobileDataProvider, (before, after) {
+        if (before?.hasValue == true && after.hasValue && before?.valueOrNull != after.valueOrNull) onTrouble();
+      }));
+    }
   }
 
   Future<void> _checkNetwork() async {
@@ -464,7 +501,10 @@ class HappFailoverRuntime with InfraLogger {
   @visibleForTesting
   Future<void> refreshWarm() async {
     final group = _group;
-    if (_disposed || _warming || group == null || _racing > 0) return;
+    if (_disposed || _warming || group == null || _racing > 0 || !_started || !machine.screenOn ||
+        !machine.autoSwitch || !happInForeground || ref.read(happTrafficSavingProvider)) {
+        return;
+      }
     _warming = true;
     final cancel = _warmCancel = Completer<void>();
     try {
@@ -477,10 +517,11 @@ class HappFailoverRuntime with InfraLogger {
       final blocked = geminiMode
           ? happGeminiPools(ref.read(happGeminiCache), profileId, tags, now).blocked
           : const <String>{};
-      final delays = await _probeMany([
-        for (final t in tags)
-          if (!blocked.contains(t)) t,
-      ], cancel: cancel);
+      final eligible = tags.where((tag) => !blocked.contains(tag)).toList();
+      if (eligible.isEmpty) return;
+      final batch = [for (var i = 0; i < 6 && i < eligible.length; i++) eligible[(_warmOffset + i) % eligible.length]];
+      _warmOffset = (_warmOffset + batch.length) % eligible.length;
+      final delays = await _probeMany(batch, cancel: cancel);
       // a round a race called off is partial: what it measured is kept by the rows, not as the list
       if (!_disposed && !cancel.isCompleted) warm.update(delays, DateTime.now());
     } catch (e) {
@@ -509,6 +550,8 @@ class HappFailoverRuntime with InfraLogger {
 
   void dispose() {
     _disposed = true;
+    _stopWarm();
+    _stopSearch();
     _timer?.cancel();
     _offUserTimer?.cancel();
     _guard?.cancel();
@@ -549,7 +592,7 @@ class HappFailoverRuntime with InfraLogger {
         restoreFromGroup: ref.read(HappifyPrefs.rememberLastServer),
       );
       if (step.switchTo != null) {
-        _log('the core came up on the group [$selected], not the user\'s choice: back to [${step.switchTo}]');
+        _log("the core came up on the group [$selected], not the user's choice: back to [${step.switchTo}]");
       }
       _apply(step);
       return;
@@ -573,6 +616,9 @@ class HappFailoverRuntime with InfraLogger {
     // restored on connecting, or switched by another part of the app: the server in use, never the
     // user's choice (that comes only as a HappUserPick)
     loggy.debug('failover: the core selected [$selected]');
+    _epoch++;
+    _preconfirmed = null;
+    _stopSearch();
     _apply(machine.coreSelected(selected, isGroup: _itemIsGroup(group, selected), now: DateTime.now()));
     // build-114: whether the user's own server is to come back is decided a moment later, once a
     // pick of theirs that this report may belong to has arrived (it comes just after the core's)
@@ -594,7 +640,7 @@ class HappFailoverRuntime with InfraLogger {
     final now = DateTime.now();
     final again = machine.reassertPick(now: now);
     if (again != null) {
-      _log('[$selected] selected by something else seconds after the user picked [${again.switchTo}]: the user\'s pick put back');
+      _log("[$selected] selected by something else seconds after the user picked [${again.switchTo}]: the user's pick put back");
       _apply(again);
       return;
     }
@@ -610,11 +656,14 @@ class HappFailoverRuntime with InfraLogger {
     if (_disposed) return;
     final group = _group;
     if (pick.groupTag != (group?.tag ?? happMainSelectorTag)) return;
-    loggy.debug('failover: the user picked [${pick.outboundTag}]');
+    loggy.debug('failover: manual selection');
     // the user's server now, even the one this runtime had moved to: kept, nothing to return to
     _ourSwitch = null;
     _ourSwitchUntil = null;
     _epoch++;
+    _intent = _selector.revision;
+    _preconfirmed = null;
+    _stopSearch();
     burst.clear();
     final isGroup = group == null ? _isGroupTag(pick.outboundTag) : _itemIsGroup(group, pick.outboundTag);
     if (!_started) {
@@ -623,7 +672,7 @@ class HappFailoverRuntime with InfraLogger {
       machine.preferredIsGroup = isGroup;
       return;
     }
-    _log('the user picked [${pick.outboundTag}]: held ${machine.timing.userHold.inSeconds} s, never switched away by itself meanwhile');
+    _log('manual hold: ${machine.timing.userHold.inSeconds} s, never switched away by itself meanwhile');
     _apply(machine.userSelected(pick.outboundTag, isGroup: isGroup, now: DateTime.now()));
   }
 
@@ -646,11 +695,16 @@ class HappFailoverRuntime with InfraLogger {
   }
 
   /// Does what [step] says: schedules the next probe, starts the checks, switches.
-  void _apply(HappFailoverStep? step) {
+  void _apply(HappFailoverStep? step, {void Function()? onConfirmed}) {
     if (step == null || _disposed) return;
     // what was in use before this step: a switch the core refuses goes back to it
     final previous = _inUse;
     final previousIsGroup = _inUseIsGroup;
+    if (previous != machine.current) {
+      _recentFailures.clear();
+      burst.clear();
+      _unavailableStreak = 0;
+    }
     _inUse = machine.current;
     _inUseIsGroup = machine.currentIsGroup;
     _publish();
@@ -659,7 +713,8 @@ class HappFailoverRuntime with InfraLogger {
     final probeIn = step.probeIn;
     if (probeIn != null) _timer = Timer(probeIn, () => unawaited(_probe()));
     if (step.switchTo case final to?) {
-      unawaited(_select(to, returning: step.returning, previous: previous, previousIsGroup: previousIsGroup));
+      unawaited(_select(to, returning: step.returning, previous: previous, previousIsGroup: previousIsGroup,
+          onConfirmed: onConfirmed));
     }
     if (step.refreshGroup && machine.current != null) {
       unawaited(ref.read(proxyRepositoryProvider).urlTest(machine.current!).run());
@@ -701,13 +756,14 @@ class HappFailoverRuntime with InfraLogger {
   Future<void> _probe() async {
     final group = _group;
     if (_disposed || group == null) return;
-    if (_busy) {
+    if (_busy || _selector.picking) {
       // another check is under way: this probe comes a moment later (its own step replaces this)
       _timer?.cancel();
       _timer = Timer(busyRetry, () => unawaited(_probe()));
       return;
     }
     final token = _enter();
+    _intent = _selector.revision;
     final epoch = _epoch;
     HappFailoverStep? step;
     var unavailable = false;
@@ -727,11 +783,16 @@ class HappFailoverRuntime with InfraLogger {
         apiAnswered = false;
         _unavailableStreak++;
         if (_unavailableStreak == 1 || _unavailableStreak % 10 == 0) {
-          loggy.warning('failover: the core\'s API does not answer ($e), ${_unavailableStreak}x');
+          loggy.warning("failover: the core's API does not answer ($e), ${_unavailableStreak}x");
           HappCheckLog.add('failover', 'core API does not answer ($e), ${_unavailableStreak}x');
         }
       }
       final viaPort = await portF;
+      if (!_valid(epoch) || current != machine.current) {
+        _leave(token);
+        if (!_disposed && epoch == _epoch) _apply(machine.recover(after: busyRetry));
+        return;
+      }
       final now = DateTime.now();
       if (viaPort == true) path.onPortOk();
       var judged = happJudgeProbe(
@@ -745,7 +806,7 @@ class HappFailoverRuntime with InfraLogger {
       final firstMismatch = mismatch && !_mismatch;
       _mismatch = mismatch;
       if (firstMismatch) {
-        _log('[$current] answers the core API (${apiDelay}ms), the local port did not; the apps\' traffic shows no failures — kept');
+        _log("[$current] answers the core API (${apiDelay}ms), the local port did not; the apps' traffic shows no failures — kept");
       }
       if (judged.pathOnly) {
         if (path.onPathOnly(current, now)) {
@@ -774,8 +835,8 @@ class HappFailoverRuntime with InfraLogger {
       final line = 'probe [$current]: api=${apiAnswered ? (apiDelay ?? 'fail') : 'unavailable'} port=${viaPort ?? '-'} → ${judged.outcome.name} (fails ${machine.fails})';
       if (judged.outcome != HappProbeOutcome.ok || _lastOutcome != HappProbeOutcome.ok) _log(line);
       _lastOutcome = judged.outcome;
-      if (!unavailable) _record(current, delay);
-      if (!unavailable && !_disposed && epoch == _epoch) {
+      if (!unavailable && _valid(epoch) && current == machine.current) _record(current, delay);
+      if (!unavailable && _valid(epoch)) {
         // the first miss: the candidates are made fresh meanwhile, so a switch needs no full probe
         if (backgroundChecks && machine.screenOn && delay == null && machine.fails == 0 && warm.due(DateTime.now(), every: const Duration(seconds: 90))) {
           unawaited(refreshWarm());
@@ -801,7 +862,7 @@ class HappFailoverRuntime with InfraLogger {
           } on HappClashUnavailable {
             prefDelay = null;
           }
-          if (!_disposed && epoch == _epoch) {
+          if (_valid(epoch)) {
             step = machine.onPreferredProbe(ok: prefDelay != null, now: DateTime.now()) ?? probed;
           }
         }
@@ -811,6 +872,10 @@ class HappFailoverRuntime with InfraLogger {
     }
     _leave(token);
     if (_disposed) return;
+    if (epoch == _epoch && !_valid(epoch)) {
+      _apply(machine.recover(after: busyRetry));
+      return;
+    }
     if (step != null && epoch == _epoch) {
       _apply(step);
     } else if (epoch == _epoch && (unavailable || step == null)) {
@@ -827,7 +892,7 @@ class HappFailoverRuntime with InfraLogger {
   /// through the tunnel) — sites reachable from Russia first. Before, two URLs through the core only
   /// within 3 s: one of them Google's, throttled on Russian mobile networks, so «нет интернета»
   /// came up while the internet was fine and the switch never happened.
-  Future<({bool ok, String detail})> _directWorks() async {
+  Future<({bool ok, String detail})> _directWorks() {
     final done = Completer<({bool ok, String detail})>();
     final tries = <Future<void>>[];
     void yes(String how) {
@@ -837,7 +902,7 @@ class HappFailoverRuntime with InfraLogger {
     for (final url in happDirectUrls(testUrl)) {
       tries.add(() async {
         try {
-          if (await api.delay(happCoreDirectTag, url: url, timeout: happDirectTimeout) != null) yes('core direct $url');
+          if (await api.delay(happCoreDirectTag, url: url) != null) yes('core direct $url');
         } on HappClashUnavailable {
           if (await _directFromApp(url)) yes('app $url');
         } catch (_) {}
@@ -902,7 +967,7 @@ class HappFailoverRuntime with InfraLogger {
       final decided = Completer<void>();
       // build-114: the race is called off once the decision is made without it (the direct check
       // said yes first, or the decision timed out): its probes never overlap the search that follows
-      final stopRace = Completer<void>();
+      final stopRace = _searchStop = Completer<void>();
       final directF = _directWorks().then((r) {
         ok = r.ok;
         detail = r.detail;
@@ -923,8 +988,10 @@ class HappFailoverRuntime with InfraLogger {
       // never longer than [happDecideMax]: a direct check that hangs decides nothing
       await Future.any<void>([
         decided.future,
+        stopRace.future,
         Future.wait([directF, raceF]),
       ]).timeout(happDecideMax, onTimeout: () {});
+      if (identical(_searchStop, stopRace)) _searchStop = null;
       if (winner == null && !stopRace.isCompleted) {
         stopRace.complete();
         // the race lets go of its probes at once; its answer (if any) is not waited for
@@ -935,6 +1002,10 @@ class HappFailoverRuntime with InfraLogger {
     }
     _leave(token);
     if (_disposed || epoch != _epoch) return;
+    if (!_valid(epoch)) {
+      _apply(machine.recover(after: busyRetry));
+      return;
+    }
     final w = winner;
     if (w != null) _preconfirmed = (tag: w, at: DateTime.now());
     // build-114: the API not answering for the candidates says nothing about the internet: the
@@ -1021,7 +1092,7 @@ class HappFailoverRuntime with InfraLogger {
               .then<void>(
                 (d) {
                   answeredApi = true;
-                  if (cancel.isCompleted && !won.isCompleted) return;
+                  if (cancel.isCompleted || _disposed) return;
                   _record(t, d);
                   if ((d ?? 0) > 0 && !won.isCompleted) won.complete(t);
                 },
@@ -1052,6 +1123,14 @@ class HappFailoverRuntime with InfraLogger {
     if (c != null && !c.isCompleted) c.complete();
   }
 
+  Completer<void>? _searchStop;
+
+  void _stopSearch() {
+    final stop = _searchStop;
+    if (stop != null && !stop.isCompleted) stop.complete();
+    _searchStop = null;
+  }
+
   Future<void> _pickReplacement() async {
     final group = _group;
     final current = machine.current;
@@ -1075,6 +1154,11 @@ class HappFailoverRuntime with InfraLogger {
         details = const [];
       } finally {
         serversSub.close();
+      }
+      if (!_valid(epoch) || !machine.autoSwitch) {
+        _leave(token);
+        if (!_disposed && epoch == _epoch) _apply(machine.recover(after: busyRetry));
+        return;
       }
       final byTag = {for (final d in details) d.tag: d};
       final byName = <String, HappServer>{};
@@ -1111,12 +1195,14 @@ class HappFailoverRuntime with InfraLogger {
       } else {
         // 2: the candidates raced, four at a time, 3 s each, the first answer wins (≤ ~15 s)
         _log('[$current] down; racing ${order.length} candidates (gemini mode: $geminiMode, blocked ${pools.blocked.length}): ${order.take(6).map(happCleanName).join(', ')}');
-        final r = await _race(order, budget: happPickBudget);
+        final stop = _searchStop = Completer<void>();
+        final r = await _race(order, budget: happPickBudget, stop: stop.future);
+        if (identical(stop, _searchStop)) _stopSearch();
         if (r.winner != null) choice = (tag: r.winner!, protocolFallback: false);
       }
       // 3: the core's API confirmed none: the best few tried for real — selected and probed through
       // the local port (the apps' own path)
-      if (choice == null && !_disposed && epoch == _epoch && fallbackProbe != null && order.isNotEmpty) {
+      if (choice == null && _valid(epoch) && machine.autoSwitch && fallbackProbe != null && order.isNotEmpty) {
         final measures = _rowMeasures(group, DateTime.now());
         final trial = await _trialOrder(order, [for (final t in order) if ((measures[t]?.ms ?? 0) > 0) t], details: byTag);
         _log('no candidate answered the core API; trying by switching: ${trial.take(happTrialMax).map(happCleanName).join(', ')}');
@@ -1135,6 +1221,10 @@ class HappFailoverRuntime with InfraLogger {
     _leave(token);
     // the user picked a server meanwhile: theirs stays
     if (_disposed || epoch != _epoch || machine.current != current) return;
+    if (!_valid(epoch) || !machine.autoSwitch) {
+      _apply(machine.recover(after: busyRetry));
+      return;
+    }
     _log('[$current] is down, moving to [${choice?.tag}] (another protocol: ${choice?.protocolFallback})');
     if (choice == null) {
       _note((
@@ -1144,8 +1234,13 @@ class HappFailoverRuntime with InfraLogger {
     } else {
       _note(null);
     }
-    _apply(machine.onReplacement(done ? choice?.tag : null, now: DateTime.now()));
-    if (choice == null) return;
+    final picked = done ? choice : null;
+    _apply(machine.onReplacement(picked?.tag, now: DateTime.now()), onConfirmed: picked == null
+        ? null
+        : () => _notifyReplacement(current, picked, geminiFallback));
+  }
+
+  void _notifyReplacement(String current, ({String tag, bool protocolFallback}) choice, bool geminiFallback) {
     final isRu = happIsRu(ref);
     final name = happCleanName(choice.tag);
     final was = happCleanName(current);
@@ -1218,12 +1313,13 @@ class HappFailoverRuntime with InfraLogger {
     _trialing = true;
     try {
     for (final tag in order) {
-      if (_disposed || epoch != _epoch) return null;
+      if (!_valid(epoch)) return null;
       _ourSwitch = tag;
       _ourSwitchUntil = DateTime.now().add(ownSwitchGrace);
       bool ok;
       try {
-        ok = (await repo.selectProxy(groupTag, tag).run()).isRight();
+        ok = await _selector.automatic(_intent, () => _valid(epoch),
+          () async => (await repo.selectProxy(groupTag, tag).run()).isRight());
       } catch (_) {
         ok = false;
       }
@@ -1233,7 +1329,9 @@ class HappFailoverRuntime with InfraLogger {
       }
       moved = true;
       await Future<void>.delayed(trialSettle);
+      if (!_valid(epoch)) return null;
       final viaPort = await _portProbe().timeout(happTrialProbeTimeout, onTimeout: () => null);
+      if (!_valid(epoch)) return null;
       _log('trial: [$tag] through the local port → ${viaPort ?? 'unknown'}');
       if (viaPort != null) _record(tag, viaPort ? _lastPortMs : null);
       if (viaPort == true) return tag;
@@ -1242,7 +1340,8 @@ class HappFailoverRuntime with InfraLogger {
       _ourSwitch = current;
       _ourSwitchUntil = DateTime.now().add(ownSwitchGrace);
       try {
-        await repo.selectProxy(groupTag, current).run();
+        await _selector.automatic(_intent, () => _valid(epoch),
+          () async => (await repo.selectProxy(groupTag, current).run()).isRight());
       } catch (_) {}
       _log('trial: nothing answered, [$current] selected back');
     }
@@ -1265,7 +1364,7 @@ class HappFailoverRuntime with InfraLogger {
         final tag = tags[next++];
         int? d;
         try {
-          d = await api.delay(tag, url: testUrl, timeout: happCandidateTimeout, cancel: cancel?.future);
+          d = await api.delay(tag, url: testUrl, cancel: cancel?.future);
         } on HappClashUnavailable {
           d = null;
         }
@@ -1294,19 +1393,21 @@ class HappFailoverRuntime with InfraLogger {
   }
 
   /// Selects [tag], which [machine] already holds as current; [previous] was in use before.
-  Future<void> _select(String tag, {required bool returning, required String? previous, required bool previousIsGroup}) async {
+  Future<void> _select(String tag, {required bool returning, required String? previous, required bool previousIsGroup, void Function()? onConfirmed}) async {
     final group = _group;
     if (_disposed || group == null) return;
     _ourSwitch = tag;
     _ourSwitchUntil = DateTime.now().add(ownSwitchGrace);
     final epoch = _epoch;
-    loggy.info('failover: selecting [$tag]${returning ? ' (back to the user\'s server)' : ''}');
+    final intent = _intent;
+    loggy.info('failover: selecting [$tag]${returning ? " (back to the user's server)" : ''}');
     // straight to the core: never through changeProxy, which is the user's pick; the selector
     // closes the old connections itself (interrupt_exist_connections), so the traffic moves at once
     final repo = ref.read(proxyRepositoryProvider);
     Future<bool> once() async {
       try {
-        return (await repo.selectProxy(group.tag, tag).run()).isRight();
+        return await _selector.automatic(intent, () => _valid(epoch) && machine.current == tag,
+          () async => (await repo.selectProxy(group.tag, tag).run()).isRight());
       } catch (e, st) {
         loggy.warning('failover: selecting [$tag] failed', e, st);
         return false;
@@ -1318,19 +1419,26 @@ class HappFailoverRuntime with InfraLogger {
     // it had moved
     var ok = await once();
     var applied = ok && await _reported(tag);
-    if (ok && !applied && !_disposed && epoch == _epoch) {
+    if (ok && !applied && _valid(epoch) && machine.current == tag) {
       _log('select [$tag]: the core still reports [${_group?.selected}] — asking again');
       ok = await once();
       applied = ok && await _reported(tag);
     }
     _log('select [$tag] → ${!ok ? 'REFUSED by the core' : applied ? 'applied' : 'ok, not reported yet'}');
-    if (ok || _disposed || epoch != _epoch || _ourSwitch != tag) return;
-    // the core said no: the old server is still the one in use
-    loggy.warning('failover: the core refused [$tag], [$previous] stays');
+    if (!_valid(epoch) || intent != _selector.revision || machine.current != tag) return;
+    if (applied && _group?.selected == tag) {
+      onConfirmed?.call();
+      return;
+    }
+    if (_ourSwitch != tag) return;
+    loggy.warning('failover: switch not confirmed');
     _ourSwitch = null;
     _ourSwitchUntil = null;
     if (previous == null || machine.current != tag) return;
-    _apply(machine.switchFailed(previous: previous, previousIsGroup: previousIsGroup, now: DateTime.now()));
+    final observed = _group;
+    final actual = observed?.selected ?? previous;
+    _apply(machine.switchFailed(previous: actual,
+        previousIsGroup: observed == null ? previousIsGroup : _itemIsGroup(observed, actual), now: DateTime.now()));
   }
 }
 

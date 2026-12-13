@@ -74,7 +74,7 @@ void main() {
         isFalse,
       );
     });
-    test('the core\'s 1 s miss is not final: waits for the next attempt', () {
+    test("the core's 1 s miss is not final: waits for the next attempt", () {
       expect(
         happPingRowDone(delay: 65535, testedAt: t0.add(const Duration(seconds: 1)), startedAt: t0, now: t0.add(const Duration(seconds: 2))),
         isFalse,
@@ -117,4 +117,25 @@ void main() {
   test('happTopByPing leaves out timeouts too', () {
     expect(happTopByPing({'a': 65535, 'b': 30, 'c': null, 'd': -1}), ['b']);
   });
+  test('a ping update traverses current tags only once, including disappeared servers', () {
+    var seen = 0;
+    final tags = List.generate(500, (i) => '$i');
+    final present = tags.skip(1).map((tag) {
+      seen++;
+      return tag;
+    });
+    expect(happGoneTags(tags, present), ['0']);
+    expect(seen, 499);
+  });
+
+  test('resume ping skips fresh, hidden and grouped entries, rotates a bounded batch', () {
+    final items = [
+      for (var i = 0; i < 20; i++)
+        (tag: '$i', isGroup: i == 0, visible: i != 1, delay: 23, testedAt: i == 2 ? t0 : null),
+    ];
+    expect(happResumePing(items, t0), ['3', '4', '5', '6', '7', '8']);
+    expect(happResumePing(items, t0, offset: 6).first, '9');
+    expect(happResumePing(items.take(3).toList(), t0), isEmpty);
+  });
+
 }

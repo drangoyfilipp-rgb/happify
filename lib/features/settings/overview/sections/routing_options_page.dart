@@ -82,7 +82,7 @@ class RoutingOptionsPage extends HookConsumerWidget {
                     hr(
                       context,
                       'Когда профиль маршрутизации выключен, работает регион (вверху справа): сайты твоей страны идут напрямую. Свои правила доступны в режиме эксперта.',
-                      'With the routing profile off, the region (top right) applies: your country\'s sites go direct. Own rules are in expert mode.',
+                      "With the routing profile off, the region (top right) applies: your country's sites go direct. Own rules are in expert mode.",
                     ),
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
@@ -211,8 +211,6 @@ class _AppBasedRoutingSection extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final t = ref.watch(translationsProvider).requireValue;
-    final appBasedRouting = t.pages.settings.routing.appBasedRouting;
     final mode = ref.watch(Preferences.perAppProxyModeInUse);
     final region = ref.watch(ConfigOptions.region);
     final service = ref.read(appBasedRoutingProvider.notifier);
@@ -280,37 +278,6 @@ class _AppBasedRoutingSection extends ConsumerWidget {
           ],
           const Divider(height: 3, thickness: 3),
         ],
-      ),
-    );
-  }
-}
-
-/// A mode under the section's name: the current one sits in a tinted pill, the other is a tap away.
-class _ModeOption extends StatelessWidget {
-  const _ModeOption({required this.label, required this.selected, required this.onTap});
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    const radius = BorderRadius.all(Radius.circular(12));
-    return Semantics(
-      button: true,
-      selected: selected,
-      child: InkWell(
-        onTap: selected ? null : onTap,
-        borderRadius: radius,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-          decoration: selected ? BoxDecoration(color: colorScheme.secondaryContainer, borderRadius: radius) : null,
-          child: Text(
-            label,
-            style: TextStyle(color: selected ? colorScheme.onSecondaryContainer : colorScheme.onSurfaceVariant),
-          ),
-        ),
       ),
     );
   }
@@ -569,7 +536,7 @@ class _PinnedOptions extends ConsumerWidget {
         divider,
         SwitchListTile.adaptive(
           title: Text(routing.resolveDestination),
-          subtitle: Text(hr(context, 'Узнаёт IP сайта на телефоне до отправки на сервер, чтобы правила по IP срабатывали точнее. Обычно не нужно.', 'Looks up the site\'s IP on the phone before sending it to the server, so IP rules match more precisely. Usually not needed.')),
+          subtitle: Text(hr(context, 'Узнаёт IP сайта на телефоне до отправки на сервер, чтобы правила по IP срабатывали точнее. Обычно не нужно.', "Looks up the site's IP on the phone before sending it to the server, so IP rules match more precisely. Usually not needed.")),
           value: ref.watch(ConfigOptions.resolveDestination),
           onChanged: ref.read(ConfigOptions.resolveDestination.notifier).update,
         ),

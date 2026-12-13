@@ -95,7 +95,7 @@ int? happExpiryWarning({required DateTime expire, required DateTime now, require
   return null;
 }
 
-/// The saved record of expiry warnings: "<end ms>:<sent,…>"; another end date (a renewal) starts over.
+/// The saved record of expiry warnings: "`<end ms>`:`<sent,…>`"; another end date (a renewal) starts over.
 Set<int> happReadExpirySent(String? raw, DateTime expire) {
   if (raw == null) return {};
   final parts = raw.split(':');

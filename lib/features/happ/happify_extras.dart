@@ -77,7 +77,7 @@ class HappAutoConnectTiles extends ConsumerWidget {
             title: Text(hr(context, 'Доверенные Wi-Fi', 'Trusted Wi-Fi')),
             subtitle: Text(
               trusted.isEmpty
-                  ? hr(context, 'Пока нет. Нажми, чтобы добавить сеть, к которой ты подключён сейчас', 'None yet. Tap to add the network you\'re on now')
+                  ? hr(context, 'Пока нет. Нажми, чтобы добавить сеть, к которой ты подключён сейчас', "None yet. Tap to add the network you're on now")
                   : '${trusted.join(', ')}\n${hr(context, 'Нажми, чтобы добавить текущую или убрать сеть', 'Tap to add the current one or remove a network')}',
             ),
             onTap: () => _editTrusted(context, ref),
@@ -110,11 +110,10 @@ class _TrustedWifiDialog extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final info = useState(first);
-    final isMounted = useIsMounted();
     useEffect(() {
       final timer = Timer.periodic(const Duration(seconds: 2), (_) async {
         final next = await _wifiInfo();
-        if (isMounted() && next != null) info.value = next;
+        if (context.mounted && next != null) info.value = next;
       });
       return timer.cancel;
     }, const []);
@@ -128,21 +127,21 @@ class _TrustedWifiDialog extends HookConsumerWidget {
 
     final text = switch (status) {
       HappWifiStatus.named => hr(context, 'Сейчас: $ssid', 'Now: $ssid'),
-      HappWifiStatus.notOnWifi => hr(context, 'Сейчас ты не подключён к Wi-Fi.', 'You\'re not on Wi-Fi right now.'),
+      HappWifiStatus.notOnWifi => hr(context, 'Сейчас ты не подключён к Wi-Fi.', "You're not on Wi-Fi right now."),
       HappWifiStatus.needPermission => hr(
         context,
         'Ты в Wi-Fi, но Android показывает имя сети только приложениям с доступом к геолокации. Happify не следит за местоположением, разрешение нужно только чтобы узнать имя сети.',
-        'You\'re on Wi-Fi, but Android only shows the network name to apps with location access. Happify doesn\'t track your location; it only needs this to read the network name.',
+        "You're on Wi-Fi, but Android only shows the network name to apps with location access. Happify doesn't track your location; it only needs this to read the network name.",
       ),
       HappWifiStatus.locationOff => hr(
         context,
         'Ты в Wi-Fi, но геолокация на телефоне выключена, а без неё Android скрывает имя сети. Включи её, чтобы добавить сеть (потом можно снова выключить).',
-        'You\'re on Wi-Fi, but location is off on the phone, and without it Android hides the network name. Turn it on to add the network (you can turn it off again later).',
+        "You're on Wi-Fi, but location is off on the phone, and without it Android hides the network name. Turn it on to add the network (you can turn it off again later).",
       ),
       HappWifiStatus.hidden => hr(
         context,
         'Ты в Wi-Fi, но телефон не сообщает имя сети. Попробуй переподключиться к Wi-Fi.',
-        'You\'re on Wi-Fi, but the phone doesn\'t tell the network name. Try reconnecting to the Wi-Fi.',
+        "You're on Wi-Fi, but the phone doesn't tell the network name. Try reconnecting to the Wi-Fi.",
       ),
     };
     return AlertDialog(
@@ -277,7 +276,7 @@ class _IpCheckTileState extends ConsumerState<_IpCheckTile> {
       final verdict = await _check();
       if (mounted) setState(() => _verdict = verdict);
     } catch (_) {
-      if (mounted) setState(() => _error = hr(context, 'Не удалось проверить, попробуй ещё раз', 'Couldn\'t check, try again'));
+      if (mounted) setState(() => _error = hr(context, 'Не удалось проверить, попробуй ещё раз', "Couldn't check, try again"));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -313,7 +312,7 @@ class _IpCheckTileState extends ConsumerState<_IpCheckTile> {
         hr(
           context,
           'Проверяет, не в спам-базах ли IP сервера. Если он «грязный», Google и Cloudflare заваливают капчами, а банки и стриминги могут не пускать. Тогда можно сразу сменить сервер',
-          'Checks whether the server\'s IP is in spam databases. A dirty IP brings endless Google and Cloudflare captchas, and banks or streaming may refuse it. Then you can switch the server right away',
+          "Checks whether the server's IP is in spam databases. A dirty IP brings endless Google and Cloudflare captchas, and banks or streaming may refuse it. Then you can switch the server right away",
         ),
       if (_error != null) _error!,
       if (verdict != null) ...[

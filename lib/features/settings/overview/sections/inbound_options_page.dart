@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
-import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:gap/gap.dart';
 import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/model/environment.dart';
 import 'package:hiddify/features/common/qr_code_dialog.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/features/settings/widget/lan_sharing_tile.dart';
 import 'package:hiddify/features/settings/widget/preference_tile.dart';
@@ -52,10 +52,10 @@ class InboundOptionsPage extends HookConsumerWidget with AppLogger {
             icon: Icons.tune_rounded,
             presentChoice: (value) => value.present(t),
           ),
-          const HappifyHint('VPN заворачивает весь трафик телефона. Режим прокси работает только для приложений, которые сами умеют прокси. Почти всегда нужен VPN.', 'VPN takes all the phone\'s traffic. Proxy mode only works for apps that support a proxy themselves. You almost always want VPN.'),
+          const HappifyHint('VPN заворачивает весь трафик телефона. Режим прокси работает только для приложений, которые сами умеют прокси. Почти всегда нужен VPN.', "VPN takes all the phone's traffic. Proxy mode only works for apps that support a proxy themselves. You almost always want VPN."),
           SwitchListTile.adaptive(
             title: Text(text.strictRoute),
-            subtitle: Text(hr(context, 'Не даёт трафику и DNS утекать мимо VPN. Если какое-то приложение в локальной сети не видит устройства, попробуй выключить.', 'Keeps traffic and DNS from leaking past the VPN. If an app can\'t see devices on your local network, try turning it off.')),
+            subtitle: Text(hr(context, 'Не даёт трафику и DNS утекать мимо VPN. Если какое-то приложение в локальной сети не видит устройства, попробуй выключить.', "Keeps traffic and DNS from leaking past the VPN. If an app can't see devices on your local network, try turning it off.")),
             secondary: const Icon(Icons.merge_rounded),
             value: ref.watch(ConfigOptions.strictRoute),
             onChanged: ref.read(ConfigOptions.strictRoute.notifier).update,

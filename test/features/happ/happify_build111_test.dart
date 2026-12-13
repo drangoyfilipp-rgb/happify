@@ -80,7 +80,7 @@ void main() {
     });
   });
 
-  test('build-111: a probe through the core\'s API is dropped at once when called off', () async {
+  test("build-111: a probe through the core's API is dropped at once when called off", () async {
     // an API that takes the request and never answers (a probe hanging on a dead server)
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     addTearDown(() => server.close(force: true));

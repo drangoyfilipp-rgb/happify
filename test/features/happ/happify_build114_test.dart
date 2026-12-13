@@ -65,7 +65,7 @@ void main() {
 
     test('a gRPC server in a subscription gets its label and transport detail', () {
       final servers = happServersOf(
-        '{"outbounds":[{"type":"vless","tag":"Лондон VLESS gRPC Reality","server":"1.2.3.4","server_port":443,'
+        '{"outbounds":[{"type":"vless","tag":"Лондон VLESS gRPC Reality","server":"1.2.3.4","server_port":443, '
         '"transport":{"type":"grpc","service_name":"x"},"tls":{"enabled":true,"reality":{"enabled":true}}}]}',
       );
       expect(servers.single.subtitle, 'VLESS · gRPC · Reality');
@@ -114,7 +114,7 @@ void main() {
     OutboundInfo item(String tag, {bool group = false, String type = 'vless'}) =>
         OutboundInfo(tag: tag, type: type, isGroup: group, isVisible: true, urlTestDelay: 100);
 
-    test('groups are never failover candidates: lowest, balance, a subscription\'s own auto-select', () {
+    test("groups are never failover candidates: lowest, balance, a subscription's own auto-select", () {
       final items = [
         item('lowest', group: true, type: 'urltest'),
         item('balance', group: true, type: 'loadbalance'),
@@ -179,7 +179,7 @@ void main() {
       expect(m.current, 'Стокгольм');
     });
 
-    test('the core up on balance while the user\'s pick is a server: back to the server at once', () {
+    test("the core up on balance while the user's pick is a server: back to the server at once", () {
       final m = HappFailoverMachine();
       final step = m.start(current: 'balance', currentIsGroup: true, preferred: 'Лондон', preferredIsGroup: false, restoreFromGroup: true);
       expect(step.switchTo, 'Лондон');
@@ -204,7 +204,7 @@ void main() {
       expect(step.refreshGroup, isTrue);
     });
 
-    test('the restore waits out the old subscription\'s list (at most 30 s), never takes it as done', () {
+    test("the restore waits out the old subscription's list (at most 30 s), never takes it as done", () {
       final t = DateTime(2026, 12, 4, 17, 26);
       final until = t.add(happRestoreWaitMax);
       expect(happRestoreWait(tags: ['lowest', 'balance', 'DoDo 1'], want: 'Lite 1', now: t, until: until), isTrue);
@@ -217,9 +217,9 @@ void main() {
   group('labels for every subscription shape (build-114: «VLESS | JSON» on LiteVPN)', () {
     test('an Xray JSON array (each config named by its remarks)', () {
       final servers = happServersOf(
-        '[{"remarks":"🇳🇱 Амстердам","outbounds":[{"protocol":"vless","tag":"proxy",'
-        '"settings":{"vnext":[{"address":"1.2.3.4","port":443}]},'
-        '"streamSettings":{"network":"xhttp","security":"tls"}},{"protocol":"freedom","tag":"direct"}]},'
+        '[{"remarks":"🇳🇱 Амстердам","outbounds":[{"protocol":"vless","tag":"proxy", '
+        '"settings":{"vnext":[{"address":"1.2.3.4","port":443}]}, '
+        '"streamSettings":{"network":"xhttp","security":"tls"}},{"protocol":"freedom","tag":"direct"}]}, '
         '{"remarks":"🇫🇮 Хельсинки","outbounds":[{"protocol":"vless","streamSettings":{"network":"grpc","security":"reality"}}]}]',
       );
       expect(servers.map((s) => s.tag), ['🇳🇱 Амстердам', '🇫🇮 Хельсинки']);
@@ -255,7 +255,7 @@ void main() {
       expect(s.subtitle, 'VMess · WS · TLS');
     });
 
-    test('a row finds its label by the core\'s tag with a suffix or without the flag', () {
+    test("a row finds its label by the core's tag with a suffix or without the flag", () {
       final servers = happServersOf('vless://u@1.1.1.1:443?type=xhttp&security=tls#%F0%9F%87%A9%F0%9F%87%AA%20Франкфурт');
       final byTag = {for (final s in servers) s.tag: s};
       final byName = {for (final s in servers) happCleanName(s.tag): s};

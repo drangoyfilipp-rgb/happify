@@ -44,8 +44,8 @@ OutboundGroup _group(String selected) => OutboundGroup(
 
 // build-114 (screenshots 17:26): a tap on a server threw the page back to the top.
 void main() {
-  testWidgets('a pick (the core\'s list reloading under it) keeps the page where it was', (tester) async {
-    SharedPreferences.setMockInitialValues({'happify_show_balancers': false});
+  testWidgets("a pick (the core's list reloading under it) keeps the page where it was", (tester) async {
+    SharedPreferences.setMockInitialValues({'happify_show_balancers': false, happPingCacheKey('lite'): '{"cached":123}'});
     final events = StreamController<OutboundGroup?>.broadcast();
     addTearDown(events.close);
     final container = ProviderContainer(
@@ -54,7 +54,7 @@ void main() {
         activeProfileProvider.overrideWith(_Active.new),
         proxiesOverviewNotifierProvider.overrideWith(() => _Overview(events.stream)),
         // a subscription whose saved config gives no rows offline (as LiteVPN's did)
-        happServersProvider.overrideWith((ref, id) async => const <HappServer>[]),
+        happServersProvider.overrideWith((ref, id) => Future.value(const <HappServer>[])),
       ],
     );
     addTearDown(container.dispose);
@@ -69,7 +69,7 @@ void main() {
               controller: scroll,
               slivers: [
                 const SliverToBoxAdapter(child: SizedBox(height: 300)),
-                SliverToBoxAdapter(child: HappServerList(profile: _profile)),
+                SliverMainAxisGroup(slivers: [HappServerList(profile: _profile)]),
                 const SliverToBoxAdapter(child: SizedBox(height: 60)),
               ],
             ),
@@ -79,9 +79,18 @@ void main() {
     );
     // the active profile known, the list watched
     await tester.pumpAndSettle();
+    events.add(OutboundGroup(tag: 'select', selected: 'cached', items: [
+      OutboundInfo(tag: 'cached', type: 'vless', isVisible: true),
+    ]));
+    await tester.pumpAndSettle();
+    expect(tester.widget<HappServerRow>(find.byType(HappServerRow)).ping, 123);
     events.add(_group('Сервер 0'));
     await tester.pumpAndSettle();
-    expect(find.text('Сервер 25', skipOffstage: false), findsOneWidget);
+    expect(find.byType(HappServerRow, skipOffstage: false).evaluate().length, lessThan(30));
+    expect(find.text('Сервер 25', skipOffstage: false), findsNothing);
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.text('Сервер 25'), findsOneWidget);
     scroll.jumpTo(1000);
     await tester.pumpAndSettle();
     expect(scroll.offset, 1000);
@@ -95,4 +104,29 @@ void main() {
     expect(scroll.offset, 1000, reason: 'the page is where it was, not at the top');
     expect(find.text('Сервер 20'), findsOneWidget);
   });
+  testWidgets('ping buffer coalesces updates, keeps newer results and flushes on close', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = (await tester.runAsync(SharedPreferences.getInstance))!;
+    var writes = 0;
+    final buffer = HappPingBuffer(prefs, 'p')..onFlush = () => writes++;
+    buffer.add({'a': 100});
+    buffer.add({'a': 70, 'b': 25});
+    expect(writes, 0);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(writes, 1);
+    expect(happReadPingCache(prefs, 'p'), {'a': 70, 'b': 25});
+    buffer.add({'a': 70, 'b': 25});
+    buffer.flush();
+    expect(writes, 1);
+    buffer.add({'a': 50});
+    buffer.flush();
+    expect(happReadPingCache(prefs, 'p'), {'a': 50, 'b': 25});
+  });
+
+  test('profile selectors ignore other profiles but not their own changes', () {
+    final original = HappProfileSlice({'p|row': 1}, 'p');
+    expect(HappProfileSlice({'p|row': 1, 'q|row': 4}, 'p'), original);
+    expect(HappProfileSlice({'p|row': 2}, 'p'), isNot(original));
+  });
+
 }

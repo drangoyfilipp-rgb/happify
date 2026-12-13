@@ -7,9 +7,11 @@ import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_server_health.dart';
+import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
 import 'package:hiddify/features/happ/reliability/happ_clash_api.dart';
+import 'package:hiddify/features/happ/reliability/happ_core_log_tap.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_machine.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_runtime.dart';
 import 'package:hiddify/features/happ/reliability/happ_platform.dart';
@@ -264,7 +266,7 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('a tap on the server the failover chose makes it the user\'s: no return', (tester) async {
+  testWidgets("a tap on the server the failover chose makes it the user's: no return", (tester) async {
     await connect(tester, selected: _helsinki, saved: _prague);
     container.listen(proxiesOverviewNotifierProvider, (_, _) {});
     await tester.pump();
@@ -286,7 +288,7 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('a probe that comes while another check runs is tried again in 3 s', (tester) async {
+  testWidgets('manual intent cancels the old candidate race and verifies the pick without waiting on the old direct request', (tester) async {
     await connect(tester, selected: _prague);
     final direct = api.hold[happCoreDirectTag] = Completer<int?>();
     api.hold[happMainSelectorTag] = Completer<int?>()..complete(null);
@@ -309,8 +311,10 @@ void main() {
     await tester.pump();
     final probes = api.count(happMainSelectorTag);
     await tester.pump(const Duration(seconds: 5));
-    expect(api.count(happMainSelectorTag), probes, reason: 'busy: not run now');
-    expect(runtime.probeScheduled, isTrue, reason: 'but not lost either');
+    expect(api.count(happMainSelectorTag), probes + 1, reason: 'new pick is checked on time');
+    expect(runtime.probeScheduled, isTrue);
+    expect(runtime.machine.preferred, _stockholm);
+    expect(repository.selects, isEmpty);
     direct.complete(null);
     await tester.pump();
     await tester.pump(const Duration(seconds: 3));
@@ -359,7 +363,7 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('build-111: the core\'s API not answering — probed through the local port, retried with the screen off', (tester) async {
+  testWidgets("build-111: the core's API not answering — probed through the local port, retried with the screen off", (tester) async {
     await connect(tester, selected: _prague, screenOn: false);
     api.unavailable = true;
     await tester.pump(const Duration(seconds: 5));
@@ -448,7 +452,7 @@ void main() {
     await disconnect(tester);
   });
 
-  test('a pick is saved as the profile\'s last server', () async {
+  test("a pick is saved as the profile's last server", () async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     await happSaveUserPick(prefs, 'p', HappUserPick(happMainSelectorTag, _prague));
@@ -485,10 +489,10 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('build-112: the core API passes, the local port fails, the apps\' traffic is fine — no switch; the probe is in the shared store', (tester) async {
+  testWidgets("build-112: the core API passes, the local port fails, the apps' traffic is fine — no switch; the probe is in the shared store", (tester) async {
     await connect(tester, selected: _prague, saved: _prague, fast: true, port: () async => false);
     await tester.pump(const Duration(seconds: 40));
-    expect(repository.selects, isEmpty, reason: 'the core\'s own test (what «Проверить подключение» shows) says alive');
+    expect(repository.selects, isEmpty, reason: "the core's own test (what «Проверить подключение» shows) says alive");
     expect(runtime.machine.level, HappLiveness.ok);
     expect(container.read(happProbeStore)[happGeminiKey('p', _prague)]?.ms, 100);
     await disconnect(tester);
@@ -552,7 +556,7 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('build-112: the phone\'s own network answers directly though the core\'s direct does not — switched', (tester) async {
+  testWidgets("build-112: the phone's own network answers directly though the core's direct does not — switched", (tester) async {
     await connect(
       tester,
       selected: _prague,
@@ -578,7 +582,7 @@ void main() {
       await tester.pump(const Duration(seconds: 1));
     }
     expect(api.count(_helsinki), greaterThanOrEqualTo(2), reason: 'raced in the decision and in the search');
-    expect(api.cancelled, greaterThanOrEqualTo(2), reason: 'the decision\'s race called off');
+    expect(api.cancelled, greaterThanOrEqualTo(2), reason: "the decision's race called off");
     expect(api.maxInFlight, lessThanOrEqualTo(2), reason: 'the search never overlaps the race before it');
     expect(api.maxInFlight, lessThanOrEqualTo(happRaceBatch));
     await disconnect(tester);
@@ -607,7 +611,7 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('build-114: balance selected by something else seconds after the user\'s pick — the pick is put back', (tester) async {
+  testWidgets("build-114: balance selected by something else seconds after the user's pick — the pick is put back", (tester) async {
     await connect(tester, selected: _prague, saved: _prague, groups: true);
     container.read(happUserPickProvider.notifier).state = HappUserPick(happMainSelectorTag, _helsinki);
     await core(tester, _helsinki);
@@ -631,7 +635,7 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('build-114: a reload putting the subscription\'s default (balance) back mid-connection — the user\'s server again', (tester) async {
+  testWidgets("build-114: a reload putting the subscription's default (balance) back mid-connection — the user's server again", (tester) async {
     await connect(tester, selected: _prague, saved: _prague, groups: true);
     await tester.pump(const Duration(seconds: 10));
     await core(tester, 'balance');
@@ -641,11 +645,106 @@ void main() {
     await disconnect(tester);
   });
 
-  testWidgets('build-114: connected on balance (the subscription\'s default) while the user\'s pick is a server — back to it', (tester) async {
+  testWidgets("build-114: connected on balance (the subscription's default) while the user's pick is a server — back to it", (tester) async {
     await connect(tester, selected: 'balance', saved: _stockholm, groups: true);
     await tester.pump(const Duration(seconds: 1));
     expect(repository.selects, [_stockholm]);
     expect(runtime.machine.current, _stockholm);
     await disconnect(tester);
   });
+  testWidgets('RPC without a matching stream report does not confirm the row', (tester) async {
+    await connect(tester, selected: _prague);
+    repository.echo = false;
+    final selection = container.read(proxiesOverviewNotifierProvider.notifier)
+        .changeProxy(happMainSelectorTag, _stockholm, requireReport: true);
+    await tester.pump();
+    for (var i = 0; i < 21; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(await selection, isFalse);
+    expect(container.read(proxiesOverviewNotifierProvider).requireValue!.selected, _prague);
+    expect(container.read(happUserPickProvider), isNull);
+    await disconnect(tester);
+  });
+
+  testWidgets('unconfirmed automatic switch returns to the reported server and stays scheduled', (tester) async {
+    await connect(tester, selected: _helsinki, saved: _prague);
+    repository.echo = false;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump(const Duration(seconds: 60));
+    for (var i = 0; i < 33; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(runtime.machine.current, _helsinki);
+    expect(runtime.machine.level, HappLiveness.warn);
+    expect(runtime.probeScheduled, isTrue);
+    await disconnect(tester);
+  });
+
+  testWidgets('switching off failover during a search cannot commit a late winner', (tester) async {
+    await connect(tester, selected: _prague, fast: true);
+    api.dead.add(happMainSelectorTag);
+    api.hold[_helsinki] = Completer<int?>();
+    api.hold[_stockholm] = Completer<int?>();
+    for (var i = 0; i < 15 && runtime.machine.level != HappLiveness.switching; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(runtime.machine.level, HappLiveness.switching);
+    await container.read(happFailoverPref.notifier).update(false);
+    api.hold[_helsinki]!.complete(30);
+    api.hold[_stockholm]!.complete(40);
+    await tester.pump(const Duration(seconds: 2));
+    expect(repository.selects, isEmpty);
+    expect(runtime.machine.current, _prague);
+    expect(runtime.probeScheduled, isTrue);
+    await disconnect(tester);
+  });
+
+  testWidgets('old server failures do not count towards a burst on the next server', (tester) async {
+    await connect(tester, selected: _prague);
+    final now = DateTime.now();
+    for (var i = 0; i < 3; i++) {
+      runtime.burst.add(now, 'a');
+    }
+    await core(tester, _helsinki);
+    expect(runtime.burst.add(now, 'b'), isFalse);
+    for (var i = 0; i < 2; i++) {
+      HappCoreLogTap.add('connection: open connection to old.invalid:443 using outbound/vless[$_prague]: i/o timeout');
+    }
+    expect(runtime.burst.add(now, 'c'), isFalse);
+    await disconnect(tester);
+  });
+
+  testWidgets('screen off suppresses reserve probes but not liveness', (tester) async {
+    await connect(tester, selected: _prague, fast: true, screenOn: false);
+    await runtime.refreshWarm();
+    await tester.pump(const Duration(seconds: 20));
+    expect(api.count(_helsinki), 0);
+    expect(api.count(_stockholm), 0);
+    expect(runtime.probeScheduled, isTrue);
+    screen.add(true);
+    await tester.pump();
+    await runtime.refreshWarm();
+    expect(api.count(_helsinki), 1);
+    await disconnect(tester);
+  });
+
+  testWidgets('late probe cannot record a failure during a pending manual choice', (tester) async {
+    await connect(tester, selected: _prague, fast: true);
+    final stale = api.hold[happMainSelectorTag] = Completer<int?>();
+    await tester.pump(runtime.machine.timing.afterConnect);
+    expect(api.count(happMainSelectorTag), 1);
+    final pending = Completer<bool>();
+    final pick = container.read(happSelectorProvider).manual(() => pending.future);
+    await tester.pump();
+    stale.complete(null);
+    await tester.pump();
+    expect(runtime.machine.fails, 0);
+    expect(runtime.probeScheduled, isTrue);
+    pending.complete(false);
+    await tester.pump();
+    expect(await pick, isFalse);
+    await disconnect(tester);
+  });
+
 }

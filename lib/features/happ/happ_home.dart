@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:circle_flags/circle_flags.dart';
 import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hiddify/core/localization/translations.dart';
@@ -17,23 +18,23 @@ import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/features/connection/model/connection_failure.dart';
 import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
-import 'package:hiddify/features/happ/happ_sub_update.dart';
-import 'package:hiddify/features/happ/happify_traffic_saving.dart';
-import 'package:hiddify/features/happ/happ_switch_guard.dart';
-import 'package:hiddify/features/happ/happify_profile_editor.dart';
+import 'package:hiddify/features/happ/happ_ping_plan.dart';
 import 'package:hiddify/features/happ/happ_server_health.dart';
+import 'package:hiddify/features/happ/happ_sub_update.dart';
+import 'package:hiddify/features/happ/happ_switch_guard.dart';
 import 'package:hiddify/features/happ/happify_gemini.dart';
 import 'package:hiddify/features/happ/happify_gemini_mode.dart';
 import 'package:hiddify/features/happ/happify_gemini_phone.dart';
 import 'package:hiddify/features/happ/happify_home_servers.dart';
-import 'package:hiddify/features/happ/happify_swipe_row.dart';
 import 'package:hiddify/features/happ/happify_last_server.dart';
+import 'package:hiddify/features/happ/happify_offline_ping.dart';
+import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happify_profile_editor.dart';
 import 'package:hiddify/features/happ/happify_row_motion.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
 import 'package:hiddify/features/happ/happify_server_titles.dart';
-import 'package:hiddify/features/happ/happ_ping_plan.dart';
-import 'package:hiddify/features/happ/happify_offline_ping.dart';
-import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happify_swipe_row.dart';
+import 'package:hiddify/features/happ/happify_traffic_saving.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_machine.dart';
 import 'package:hiddify/features/happ/reliability/happ_failover_runtime.dart';
 import 'package:hiddify/features/happ/reliability/happ_notifications.dart';
@@ -61,8 +62,42 @@ import 'package:shared_preferences/shared_preferences.dart';
 // opening onto its servers, which can be picked before connecting as well as after.
 
 /// Happ's palette, light and dark.
-class HappColors {
-  const HappColors._({
+enum HappColors {
+  light(
+    background: Color(0xFFEFF0F4),
+    shape: Color(0xFFFAFAFC),
+    card: Colors.white,
+    band: Color(0xFFEEF1FC),
+    bandLine: Color(0xFFDFE4F5),
+    row: Color(0xFFFAFAFC),
+    rowLine: Color(0xFFEFF0F4),
+    selectedRow: Color(0xFFE4EAFD),
+    title: Color(0xFF1B1C22),
+    subtitle: Color(0xFF686A77),
+    icon: Color(0xFF5F5B95),
+    accent: Color(0xFF4F72EE),
+    power: Color(0xFFB3B4BD),
+    powerOn: Color(0xFF6A5CF0),
+  ),
+
+  dark(
+    background: Color(0xFF151518),
+    shape: Color(0xFF1C1C20),
+    card: Color(0xFF232328),
+    band: Color(0xFF262B3B),
+    bandLine: Color(0xFF30374C),
+    row: Color(0xFF1D1D22),
+    rowLine: Color(0xFF151518),
+    selectedRow: Color(0xFF2B3352),
+    title: Color(0xFFE9E9F1),
+    subtitle: Color(0xFF8D8D99),
+    icon: Color(0xFFA7A3D8),
+    accent: Color(0xFF7C9CFF),
+    power: Color(0xFF55555E),
+    powerOn: Color(0xFF8C82FF),
+  );
+
+  const HappColors({
     required this.background,
     required this.shape,
     required this.card,
@@ -98,40 +133,6 @@ class HappColors {
   // background, the rows half a step back from the card with the background showing between
   // them, a blue-tinted info strip, an indigo-tinted selected row, the same accents; text dark
   // enough to read (title ~16:1, subtitle ~4.8:1 on the rows).
-  static const light = HappColors._(
-    background: Color(0xFFEFF0F4),
-    shape: Color(0xFFFAFAFC),
-    card: Colors.white,
-    band: Color(0xFFEEF1FC),
-    bandLine: Color(0xFFDFE4F5),
-    row: Color(0xFFFAFAFC),
-    rowLine: Color(0xFFEFF0F4),
-    selectedRow: Color(0xFFE4EAFD),
-    title: Color(0xFF1B1C22),
-    subtitle: Color(0xFF686A77),
-    icon: Color(0xFF5F5B95),
-    accent: Color(0xFF4F72EE),
-    power: Color(0xFFB3B4BD),
-    powerOn: Color(0xFF6A5CF0),
-  );
-
-  static const dark = HappColors._(
-    background: Color(0xFF151518),
-    shape: Color(0xFF1C1C20),
-    card: Color(0xFF232328),
-    band: Color(0xFF262B3B),
-    bandLine: Color(0xFF30374C),
-    row: Color(0xFF1D1D22),
-    rowLine: Color(0xFF151518),
-    selectedRow: Color(0xFF2B3352),
-    title: Color(0xFFE9E9F1),
-    subtitle: Color(0xFF8D8D99),
-    icon: Color(0xFFA7A3D8),
-    accent: Color(0xFF7C9CFF),
-    power: Color(0xFF55555E),
-    powerOn: Color(0xFF8C82FF),
-  );
-
   static HappColors of(BuildContext context) => Theme.of(context).brightness == Brightness.dark ? dark : light;
 }
 
@@ -705,20 +706,21 @@ bool happLiveSortDue({
   bool held = false,
 }) {
   if (!sameKey || lastAt == null) return true;
+  if (held) return false;
   if (testing) return now.difference(lastAt) >= happLiveSortEvery;
   if (wasTesting) return true;
-  if (changed && !held) return now.difference(lastAt) >= happLiveSortEvery;
+  if (changed) return now.difference(lastAt) >= happLiveSortEvery;
   return false;
 }
 
-/// Build-117: how long after a tap on a row the rows hold still (outside a running test).
+/// Build-117: how long after a tap on a row the rows hold still even during a test.
 const happTapHold = Duration(seconds: 4);
 
 /// Build-117: when the next move may come: [happLiveSortEvery] after the last one, and not before
 /// the hold of a tap ends.
 Duration happLiveSortWait({required DateTime now, required DateTime? lastAt, required DateTime? tapAt, required bool testing}) {
   var wait = happLiveSortEvery - now.difference(lastAt ?? now);
-  if (!testing && tapAt != null) {
+  if (tapAt != null) {
     final hold = happTapHold - now.difference(tapAt);
     if (hold > wait) wait = hold;
   }
@@ -829,7 +831,7 @@ final happServersProvider = FutureProvider.autoDispose.family<List<HappServer>, 
   });
 });
 
-/// The last real delays the core measured, per profile: "happify_ping_<profile id>" holds a JSON
+/// The last real delays the core measured, per profile: "happify_ping_`<profile id>`" holds a JSON
 /// map of server tag → ms (-1 for a server that did not answer). Shown, greyed by nothing but
 /// their age, while disconnected. Only the core's URL test writes here: a TCP handshake from the
 /// app is answered at once by whatever VPN tunnel the phone has up (ours or another app's), which
@@ -837,7 +839,52 @@ final happServersProvider = FutureProvider.autoDispose.family<List<HappServer>, 
 String happPingCacheKey(String profileId) => 'happify_ping_$profileId';
 
 /// Bumped whenever a cache above is written, so the rows read it again.
-final happPingCacheRevision = StateProvider<int>((ref) => 0);
+final happPingCacheRevision = StateProvider.autoDispose.family<int, String>((ref, id) => 0);
+
+/// Keep deltas rather than replaying an older core snapshot over newer offline results.
+class HappPingBuffer {
+  HappPingBuffer(this.prefs, this.id);
+  final SharedPreferences prefs;
+  final String id;
+  final pending = <String, int>{};
+  VoidCallback? onFlush;
+  Map<String, int> _previous = const {};
+  Timer? _timer;
+
+  void add(Map<String, int> snapshot) {
+    for (final entry in snapshot.entries) {
+      if (_previous[entry.key] != entry.value) pending[entry.key] = entry.value;
+    }
+    _previous = snapshot;
+    if (pending.isNotEmpty) _timer ??= Timer(const Duration(milliseconds: 350), flush);
+  }
+
+  void flush() {
+    _timer?.cancel();
+    _timer = null;
+    if (pending.isEmpty) return;
+    final merged = {...happReadPingCache(prefs, id), ...pending};
+    pending.clear();
+    final raw = jsonEncode(merged);
+    if (prefs.getString(happPingCacheKey(id)) != raw) {
+      unawaited(prefs.setString(happPingCacheKey(id), raw));
+      onFlush?.call();
+    }
+  }
+}
+
+/// Compare one subscription's slice, including manual marks which are updated separately.
+class HappProfileSlice<T> {
+  HappProfileSlice(Map<String, T> all, String id, {bool manual = false})
+      : values = {for (final e in all.entries) if (e.key.startsWith('$id|')) e.key: e.value},
+        marks = {if (manual) for (final e in happGeminiManualMarks.entries) if (e.key.startsWith('$id|')) e.key: e.value};
+  final Map<String, T> values;
+  final Map<String, DateTime> marks;
+  @override
+  bool operator ==(Object other) => other is HappProfileSlice<T> && mapEquals(values, other.values) && mapEquals(marks, other.marks);
+  @override
+  int get hashCode => Object.hash(values.length, marks.length);
+}
 
 Map<String, int> happReadPingCache(SharedPreferences? prefs, String profileId) {
   final raw = prefs?.getString(happPingCacheKey(profileId));
@@ -1062,17 +1109,18 @@ class HappHomeContent extends HookConsumerWidget {
                     ),
                   ),
                 for (final p in profiles)
-                  SliverToBoxAdapter(
+                  SliverPadding(
                     key: ValueKey('happ_card_${p.id}'),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
-                      child: HappProfileCard(
+                    padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+                    sliver: SliverMainAxisGroup(slivers: [
+                      SliverToBoxAdapter(child: HappProfileCard(
                         profile: p,
                         expanded: open.contains(p.id),
                         onToggle: () => setExpanded(open.contains(p.id) ? ({...open}..remove(p.id)) : {...open, p.id}),
                         onExpand: () => setExpanded({...open, p.id}),
-                      ),
-                    ),
+                      )),
+                      if (open.contains(p.id)) HappServerList(profile: p),
+                    ]),
                   ),
                 // room under the last card for the «Быстрые настройки» tab (32) laid over the bottom
                 // edge, so the last card's header and buttons scroll fully clear of it
@@ -1238,7 +1286,7 @@ class HappProfileCard extends HookConsumerWidget {
     final band = remote != null;
     final lineColor = band ? c.bandLine : c.rowLine;
     return ClipRRect(
-      borderRadius: BorderRadius.circular(16),
+      borderRadius: expanded ? const BorderRadius.vertical(top: Radius.circular(16)) : BorderRadius.circular(16),
       child: ColoredBox(
         color: c.card,
         child: Column(
@@ -1408,20 +1456,7 @@ class HappProfileCard extends HookConsumerWidget {
                 ),
               ),
             ],
-            AnimatedSize(
-              duration: const Duration(milliseconds: 220),
-              curve: Curves.easeOutCubic,
-              alignment: Alignment.topCenter,
-              child: expanded
-                  ? Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(height: 1, color: lineColor),
-                        HappServerList(profile: profile),
-                      ],
-                    )
-                  : const SizedBox(width: double.infinity),
-            ),
+            if (expanded) Container(height: 1, color: lineColor),
           ],
         ),
       ),
@@ -1556,7 +1591,7 @@ class _TrafficBar extends StatelessWidget {
       height: 21,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: c.subtitle.withValues(alpha: .45), width: 1),
+        border: Border.all(color: c.subtitle.withValues(alpha: .45)),
         color: c.card.withValues(alpha: .5),
       ),
       clipBehavior: Clip.antiAlias,
@@ -1603,7 +1638,8 @@ class HappServerList extends HookConsumerWidget {
     final lastLive = useRef<OutboundGroup?>(null);
     final live = happLiveOrLast(live: liveNow, last: lastLive.value, activeAndRunning: running && isActive);
     lastLive.value = running && isActive ? live : null;
-    final offline = ref.watch(happServersProvider(profile.id)).valueOrNull ?? const <HappServer>[];
+    final data = ref.watch(happServersProvider(profile.id));
+    final offline = data.valueOrNull ?? const <HappServer>[];
     final details = {for (final s in offline) s.tag: s};
     final detailsByName = <String, HappServer>{};
     for (final s in offline) {
@@ -1614,8 +1650,12 @@ class HappServerList extends HookConsumerWidget {
     final pins = pinnedSet(ref.watch(HappifyPrefs.pinnedServers));
     final showGroups = ref.watch(HappifyPrefs.showBalancers);
     final prefs = ref.watch(sharedPreferencesProvider).valueOrNull;
-    ref.watch(happPingCacheRevision);
-    final cached = happReadPingCache(prefs, profile.id);
+    final revision = ref.watch(happPingCacheRevision(profile.id));
+    final buffer = useMemoized(() => prefs == null ? null : HappPingBuffer(prefs, profile.id), [prefs, profile.id]);
+    useEffect(() => buffer?.flush, [buffer]);
+    final rawCache = prefs?.getString(happPingCacheKey(profile.id));
+    final persisted = useMemoized(() => happReadPingCache(prefs, profile.id), [prefs, profile.id, rawCache, revision]);
+    final cached = buffer == null || buffer.pending.isEmpty ? persisted : {...persisted, ...buffer.pending};
     final pending = ref.watch(happPingPending.select((p) => p[profile.id]));
     // this subscription's own «Сортировка серверов» (its «Изменить» sheet)
     final sortRule = ref.watch(happProfileSortProvider(profile.id));
@@ -1636,6 +1676,32 @@ class HappServerList extends HookConsumerWidget {
     final liveSortTick = useState(0);
     // build-117: when a row was last tapped (the rows hold still for happTapHold after it)
     final liveSortTapAt = useRef<DateTime?>(null);
+    final fingers = useRef(<int>{});
+    final scrolling = Scrollable.maybeOf(context)?.position.isScrollingNotifier;
+    useEffect(() {
+      void stopped() {
+        if (scrolling?.value == false) {
+          liveSortTapAt.value = DateTime.now();
+          liveSortTick.value++;
+        }
+      }
+      scrolling?.addListener(stopped);
+      return () => scrolling?.removeListener(stopped);
+    }, [scrolling]);
+    void release(PointerEvent e) {
+      fingers.value.remove(e.pointer);
+      if (fingers.value.isEmpty) {
+        liveSortTapAt.value = DateTime.now();
+        liveSortTick.value++;
+      }
+    }
+    Widget hold(Widget child) => Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (e) => fingers.value.add(e.pointer),
+      onPointerUp: release,
+      onPointerCancel: release,
+      child: child,
+    );
     final geminiModeOn = ref.watch(HappifyPrefs.geminiMode);
     useEffect(() => () => liveSortTimer.value?.cancel(), const []);
     final picked = useState<String?>(null);
@@ -1643,19 +1709,18 @@ class HappServerList extends HookConsumerWidget {
     final switching = useState<String?>(null);
     // last tap wins: only the newest tap's switch clears the spinner and shows its message
     final taps = useRef(HappLatestWins());
-    final isMounted = useIsMounted();
     final lastKey = happLastServerKey(profile.id);
     // «Скрыть» by a swipe: this subscription's hidden servers
     ref.watch(happHiddenRevision);
     final hidden = happHiddenServers(prefs, profile.id);
     // «Лучшие для Gemini»: the results of the last 15 minutes, and whether the rows go by them
-    final geminiCache = ref.watch(happGeminiCache);
-    final geminiCountries = ref.watch(happGeminiCountries);
+    final geminiCache = ref.watch(happGeminiCache.select((all) => HappProfileSlice(all, profile.id, manual: true))).values;
+    final geminiCountries = ref.watch(happGeminiCountries.select((all) => HappProfileSlice(all, profile.id))).values;
     final geminiTesting = ref.watch(happGeminiPending.select((p) => p[profile.id])) ?? const <String>{};
     final geminiSorted = ref.watch(happGeminiSorted.select((s) => s.contains(profile.id)));
     HappGeminiResult? gem(String tag) => happGeminiOf(geminiCache, profile.id, tag, now);
     // build-112: the failover's probes, and one rule for every row: the newest measurement wins
-    final probes = ref.watch(happProbeStore);
+    final probes = ref.watch(happProbeStore.select((all) => HappProfileSlice(all, profile.id))).values;
     HappMeasure? probeOf(String tag) => probes[happGeminiKey(profile.id, tag)];
 
     final liveItems = live == null
@@ -1673,17 +1738,7 @@ class HappServerList extends HookConsumerWidget {
           else if (p.urlTestDelay >= ConnectionConst.maxDelay)
             p.tag: -1,
     };
-    useEffect(() {
-      if (prefs == null || measured.isEmpty) return null;
-      final merged = {...happReadPingCache(prefs, profile.id), ...measured};
-      final raw = jsonEncode(merged);
-      if (prefs.getString(happPingCacheKey(profile.id)) != raw) {
-        Future.microtask(() async {
-          await prefs.setString(happPingCacheKey(profile.id), raw);
-        });
-      }
-      return null;
-    }, [jsonEncode(measured)]);
+    buffer?.add(measured);
 
     void snack(String ru, String en) {
       if (!context.mounted) return;
@@ -1726,29 +1781,19 @@ class HappServerList extends HookConsumerWidget {
       var confirmed = false;
       try {
         confirmed = await happWithDeadline<bool>(
-          () async {
-            final ok = await app.read(proxiesOverviewNotifierProvider.notifier).changeProxy(group, tag);
-            if (!ok) return false;
-            // the core said yes; its list says so too within a moment
-            final until = DateTime.now().add(const Duration(seconds: 2));
-            while (DateTime.now().isBefore(until) && taps.value.isLatest(ticket) && isMounted()) {
-              if (app.read(proxiesOverviewNotifierProvider).valueOrNull?.selected == tag) break;
-              await Future<void>.delayed(const Duration(milliseconds: 100));
-            }
-            return true;
-          },
+          () => app.read(proxiesOverviewNotifierProvider.notifier).changeProxy(group, tag, requireReport: true),
           deadline: happSwitchDeadline,
           fallback: false,
         );
       } finally {
-        if (isMounted() && taps.value.isLatest(ticket)) switching.value = null;
+        if (context.mounted && taps.value.isLatest(ticket)) switching.value = null;
       }
-      if (!isMounted() || !taps.value.isLatest(ticket)) return;
+      if (!context.mounted || !taps.value.isLatest(ticket)) return;
       final name = display(tag);
       if (confirmed) {
         snack('Подключено к $name', 'Connected to $name');
       } else {
-        snack('Не удалось переключиться на $name', 'Could not switch to $name');
+        snack('Смена сервера не подтверждена: $name', 'Switch not confirmed: $name');
       }
     }
 
@@ -1794,7 +1839,7 @@ class HappServerList extends HookConsumerWidget {
       } catch (_) {
         // a failed step never keeps the spinner; the connect button shows the state
       } finally {
-        if (isMounted() && taps.value.isLatest(ticket)) switching.value = null;
+        if (context.mounted && taps.value.isLatest(ticket)) switching.value = null;
       }
     }
 
@@ -1810,7 +1855,6 @@ class HappServerList extends HookConsumerWidget {
         ?..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            duration: const Duration(seconds: 4),
             content: Text(hr(context, 'Скрыт: $name', 'Hidden: $name')),
             action: SnackBarAction(
               label: hr(context, 'Отменить', 'Undo'),
@@ -1896,7 +1940,8 @@ class HappServerList extends HookConsumerWidget {
         final now = DateTime.now();
         final changed = last != null && !listEquals(last.tags, fresh);
         final tapAt = liveSortTapAt.value;
-        final held = tapAt != null && now.difference(tapAt) < happTapHold;
+        final moving = fingers.value.isNotEmpty || (scrolling?.value ?? false);
+        final held = moving || tapAt != null && now.difference(tapAt) < happTapHold;
         final due = happLiveSortDue(
           sameKey: last != null && last.key == key,
           testing: testingNow,
@@ -1911,10 +1956,10 @@ class HappServerList extends HookConsumerWidget {
           // one timer brings the next move; none while the app is in the background (screen off)
           final resumed = WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused &&
               WidgetsBinding.instance.lifecycleState != AppLifecycleState.hidden;
-          if ((testingNow || changed) && resumed && !(liveSortTimer.value?.isActive ?? false)) {
+          if (!moving && changed && resumed && !(liveSortTimer.value?.isActive ?? false)) {
             final wait = happLiveSortWait(now: now, lastAt: liveSortAt.value, tapAt: tapAt, testing: testingNow);
             liveSortTimer.value = Timer(wait, () {
-              if (isMounted()) liveSortTick.value++;
+              if (context.mounted) liveSortTick.value++;
             });
           }
           final tags = keep(last.tags);
@@ -1932,8 +1977,32 @@ class HappServerList extends HookConsumerWidget {
       return fresh;
     }
 
+    Widget rows<T>(List<T> items, String Function(T) tag, Widget Function(T) buildRow, int hiddenCount) {
+      final index = {for (final (i, item) in items.indexed) ValueKey(tag(item)): i};
+      return SliverList.builder(
+        itemCount: items.length + (hiddenCount > 0 ? 1 : 0),
+        // The outer motion renderer needs paint when its sliver offset changes.
+        addRepaintBoundaries: false,
+        findChildIndexCallback: (key) => index[key],
+        itemBuilder: (context, i) {
+          if (i == items.length) return hiddenFooter(hiddenCount);
+          final item = items[i];
+          final child = RepaintBoundary(child: hold(buildRow(item)));
+          return HappMoveOnReorder(
+            key: ValueKey(tag(item)),
+            child: i + 1 == items.length && hiddenCount == 0
+                ? ClipRRect(borderRadius: const BorderRadius.vertical(bottom: Radius.circular(16)), child: child)
+                : child,
+          );
+        },
+      );
+    }
+
     if (live != null && liveItems.isNotEmpty) {
       // lowest first, then balance; the servers in the order of the rule
+      int? livePing(OutboundInfo p) => happRowPing(
+        gemini: gem(p.tag), core: happCoreMeasure(p), probe: probeOf(p.tag), cached: happCoreDelay(p) ?? cached[p.tag],
+      );
       final groups = liveItems.where((e) => e.isGroup).toList()
         ..sort((a, b) => (a.tag == lowestGroupTag ? 0 : 1).compareTo(b.tag == lowestGroupTag ? 0 : 1));
       final byTag = {
@@ -1949,7 +2018,7 @@ class HappServerList extends HookConsumerWidget {
                 tag: p.tag,
                 name: display(p.tag),
                 index: order[p.tag] ?? (1 << 19) + i,
-                ping: happRowPing(gemini: gem(p.tag), core: happCoreMeasure(p), probe: probeOf(p.tag), cached: happCoreDelay(p) ?? cached[p.tag]),
+                ping: livePing(p),
                 country:
                     happCountryFromName(p.tagDisplay.isEmpty ? p.tag : p.tagDisplay) ??
                     (p.ipinfo.countryCode.isEmpty ? null : p.ipinfo.countryCode),
@@ -1981,7 +2050,7 @@ class HappServerList extends HookConsumerWidget {
             : detailOf(proxy.tag)?.subtitle ?? happProtocolLabel(proxy.typeWithoutStatus.isEmpty ? '—' : proxy.typeWithoutStatus),
         ping: proxy.isGroup
             ? happCoreDelay(proxy)
-            : happRowPing(gemini: gem(proxy.tag), core: happCoreMeasure(proxy), probe: probeOf(proxy.tag), cached: happCoreDelay(proxy)),
+            : livePing(proxy),
         gemini: proxy.isGroup ? null : happRowGemini(gem(proxy.tag), core: happCoreMeasure(proxy), probe: probeOf(proxy.tag)),
         geminiCountry: proxy.isGroup || gem(proxy.tag) == null ? null : happGeminiCountryOf(geminiCountries, profile.id, proxy.tag),
         speed: proxy.isGroup ? null : happFreshSpeed(speeds, proxy.tag, now),
@@ -1997,27 +2066,27 @@ class HappServerList extends HookConsumerWidget {
         colors: c,
         ),
       );
-      // build-114: each row slides to its new place when the order changes (stable key per server)
-      Widget row(OutboundInfo proxy) => HappMoveOnReorder(key: ValueKey(proxy.tag), child: liveRow(proxy));
       final hiddenHere = hidden.where((t) => byTag.containsKey(t) && t != live.selected).length;
-      return Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (final proxy in groups) row(proxy),
-          for (final proxy in servers) row(proxy),
-          if (hiddenHere > 0) hiddenFooter(hiddenHere),
-        ],
-      );
+      return rows<OutboundInfo>([...groups, ...servers], (p) => p.tag, liveRow, hiddenHere);
     }
 
     if (offline.isEmpty) {
-      return Padding(
-        padding: const EdgeInsets.all(20),
-        child: Text(
-          hr(context, 'Нет серверов', 'No servers'),
-          style: TextStyle(color: c.subtitle),
-        ),
-      );
+      return SliverToBoxAdapter(child: ColoredBox(
+        color: c.row,
+        child: data.isLoading
+            ? Semantics(label: hr(context, 'Загрузка серверов', 'Loading servers'), child: Column(children: [
+                for (var i = 0; i < 3; i++)
+                  Padding(padding: const EdgeInsets.all(16), child: Row(children: [
+                    CircleAvatar(radius: 12, backgroundColor: c.bandLine),
+                    const SizedBox(width: 12),
+                    Flexible(child: Container(width: 160 - 20.0 * i, height: 12,
+                        decoration: BoxDecoration(borderRadius: BorderRadius.circular(6), color: c.bandLine))),
+                  ])),
+              ]))
+            : Padding(padding: const EdgeInsets.all(20), child: Text(
+                data.hasError ? hr(context, 'Не удалось загрузить серверы', 'Could not load servers')
+                    : hr(context, 'Нет серверов', 'No servers'), style: TextStyle(color: c.subtitle))),
+      ));
     }
     // the saved last server only while this subscription is not running: while it runs (its list
     // still loading) the core's choice is the truth, and a stale pref must not show as active
@@ -2059,19 +2128,13 @@ class HappServerList extends HookConsumerWidget {
       colors: c,
       ),
     );
-    Widget offlineRow(({String tag, String subtitle, IconData? icon}) s) =>
-        HappMoveOnReorder(key: ValueKey(s.tag), child: offlineSwipeRow(s));
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (showGroups) ...[
-          offlineRow((tag: lowestGroupTag, subtitle: _groupSubtitle(context, lowestGroupTag), icon: _groupIcon(lowestGroupTag))),
-          offlineRow((tag: balanceGroupTag, subtitle: _groupSubtitle(context, balanceGroupTag), icon: _groupIcon(balanceGroupTag))),
-        ],
-        for (final s in sorted) offlineRow((tag: s.tag, subtitle: s.subtitle, icon: null)),
-        if (hiddenOffline > 0) hiddenFooter(hiddenOffline),
+    return rows<({String tag, String subtitle, IconData? icon})>([
+      if (showGroups) ...[
+        (tag: lowestGroupTag, subtitle: _groupSubtitle(context, lowestGroupTag), icon: _groupIcon(lowestGroupTag)),
+        (tag: balanceGroupTag, subtitle: _groupSubtitle(context, balanceGroupTag), icon: _groupIcon(balanceGroupTag)),
       ],
-    );
+      for (final s in sorted) (tag: s.tag, subtitle: s.subtitle, icon: null),
+    ], (s) => s.tag, offlineSwipeRow, hiddenOffline);
   }
 
   static IconData? _groupIcon(String tag) => switch (tag) {

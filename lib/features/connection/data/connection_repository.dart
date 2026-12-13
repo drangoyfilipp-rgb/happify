@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -99,7 +100,13 @@ class ConnectionRepositoryImpl with ExceptionHandler, InfraLogger implements Con
       // before this connection writes its own, so the tunnel never starts on the test's.
       // (and none starts while this connection is made).
       TaskEither<ConnectionFailure, Unit>(
-        () => singbox.offlineTest.exclusive(() => _connect(activeProfile, disableMemoryLimit).run()),
+        () async {
+          try {
+            return await singbox.offlineTest.exclusive(() => _connect(activeProfile, disableMemoryLimit).run());
+          } on TimeoutException catch (e, st) {
+            return left(ConnectionFailure.unexpected(e, st));
+          }
+        },
       );
 
   TaskEither<ConnectionFailure, Unit> _connect(ProfileEntity activeProfile, bool disableMemoryLimit) => setup().flatMap(

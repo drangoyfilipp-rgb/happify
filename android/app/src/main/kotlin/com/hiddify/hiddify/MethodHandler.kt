@@ -54,8 +54,8 @@ class MethodHandler(private val scope: CoroutineScope) : FlutterPlugin,
         when (call.method) {
             Trigger.HappifyPingLock.method -> {
                 val args = call.arguments as? Map<*, *>
-                com.hiddify.hiddify.bg.HappifyPingLock.active = args?.get("on") as? Boolean ?: false
-                result.success(null)
+                val on = args?.get("on") as? Boolean
+                result.success(on != null && com.hiddify.hiddify.bg.HappifyPingLock.test(on))
             }
 
             Trigger.GetGrpcServerPublicKey.method -> {

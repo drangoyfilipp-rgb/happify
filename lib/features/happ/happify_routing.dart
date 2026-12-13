@@ -437,18 +437,28 @@ class HappifyRoutingSection extends ConsumerWidget {
             style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
         ),
+        RadioGroup<HappifyRouting>(
+          groupValue: preset,
+              onChanged: (value) async {
+                if (value == null) return;
+                if (value == HappifyRouting.custom && !hasCustom) {
+                  await askCustomRouting(context, ref);
+                } else {
+                  await setHappifyRouting(ref, value);
+                }
+              },
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
         for (final option in HappifyRouting.values)
           if (option != HappifyRouting.subscription || hasSub || preset == option)
             RadioListTile<HappifyRouting>.adaptive(
               value: option,
-              groupValue: preset,
               title: Text(option.present(context)),
               subtitle: Text(
                 option == HappifyRouting.subscription && subFailed
                     ? hr(
                         context,
                         'Подписка прислала маршрутизацию, но её не удалось прочитать. Правила не применены',
-                        'The subscription sent routing that couldn\'t be read. No rules applied',
+                        "The subscription sent routing that couldn't be read. No rules applied",
                       )
                     : option.explain(context),
               ),
@@ -459,14 +469,8 @@ class HappifyRoutingSection extends ConsumerWidget {
                       onPressed: () => askCustomRouting(context, ref),
                     )
                   : null,
-              onChanged: (value) async {
-                if (value == null) return;
-                if (value == HappifyRouting.custom && !hasCustom) {
-                  await askCustomRouting(context, ref);
-                } else {
-                  await setHappifyRouting(ref, value);
-                }
-              },
+            ),
+          ]),
             ),
         if (roscom)
           SwitchListTile.adaptive(

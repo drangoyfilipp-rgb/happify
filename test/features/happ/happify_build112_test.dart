@@ -60,7 +60,7 @@ void main() {
     test('a fresh core ping clears an older Gemini «no answer» (the red dash)', () {
       final gem = (verdict: HappGeminiVerdict.noAnswer, ping: -1, at: t0);
       final core = (ms: 180, at: t1);
-      expect(happRowPing(gemini: gem, core: core, cached: null), 180);
+      expect(happRowPing(gemini: gem, core: core), 180);
       expect(happRowGemini(gem, core: core), isNull, reason: 'no red ✦ over a server that answers');
     });
 
@@ -71,7 +71,7 @@ void main() {
       expect(happRowGemini(gem, core: core), HappGeminiVerdict.noAnswer);
     });
 
-    test('the failover\'s probe counts like any other measurement', () {
+    test("the failover's probe counts like any other measurement", () {
       final gem = (verdict: HappGeminiVerdict.noAnswer, ping: -1, at: t0);
       expect(happRowPing(gemini: gem, probe: (ms: 95, at: t1)), 95);
       expect(happRowGemini(gem, probe: (ms: 95, at: t1)), isNull);
@@ -84,7 +84,7 @@ void main() {
       expect(happRowPing(), isNull);
     });
 
-    test('the core\'s URL test carries its own time', () {
+    test("the core's URL test carries its own time", () {
       final ok = OutboundInfo(tag: 'a', urlTestDelay: 150, urlTestTime: Timestamp.fromDateTime(t1.toUtc()));
       final failed = OutboundInfo(tag: 'b', urlTestDelay: 65535, urlTestTime: Timestamp.fromDateTime(t1.toUtc()));
       expect(happCoreMeasure(ok), (ms: 150, at: t1));
@@ -116,10 +116,10 @@ void main() {
     test('both answer: ok', () {
       expect(happJudgeProbe(apiAnswered: true, apiDelay: 100, viaPort: true).outcome, HappProbeOutcome.ok);
     });
-    test('the API passes, the port fails, the apps\' traffic is fine: kept (the core\'s test decides)', () {
+    test("the API passes, the port fails, the apps' traffic is fine: kept (the core's test decides)", () {
       expect(happJudgeProbe(apiAnswered: true, apiDelay: 100, viaPort: false).outcome, HappProbeOutcome.ok);
     });
-    test('the API passes, the port fails and the apps\' connections fail: dead', () {
+    test("the API passes, the port fails and the apps' connections fail: dead", () {
       final j = happJudgeProbe(apiAnswered: true, apiDelay: 100, viaPort: false, realTrafficFailing: true);
       expect(j.outcome, HappProbeOutcome.dead);
       expect(j.pathOnly, isTrue);
@@ -139,7 +139,7 @@ void main() {
       expect(happJudgeProbe(apiAnswered: false, apiDelay: null, viaPort: null).outcome, HappProbeOutcome.unknown);
       expect(happJudgeProbe(apiAnswered: false, apiDelay: null, viaPort: false).outcome, HappProbeOutcome.dead);
     });
-    test('the port failing on two servers is the phone\'s path, not the servers', () {
+    test("the port failing on two servers is the phone's path, not the servers", () {
       final w = HappPathWatch();
       final now = DateTime(2026, 12, 3, 21);
       expect(w.onPathOnly('a', now), isFalse);

@@ -295,7 +295,7 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
     // after this event: a provider may not change another while it emits
     Future.microtask(() {
       try {
-        happEmitUserPick(ref, pick.group, pick.tag);
+        if (_picks.isLatest(pick.group, pick.gen)) happEmitUserPick(ref, pick.group, pick.tag);
       } catch (_) {}
     });
   }
@@ -326,8 +326,8 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
 
   /// Selects [outboundTag] in [groupTag]; true once the core has taken it. Never waits longer than
   /// [happSelectDeadline]: on timeout or any error the «switch failed» toast shows and it is false.
-  Future<bool> changeProxy(String groupTag, String outboundTag) async {
-    loggy.debug("changing proxy, group: [$groupTag] - outbound: [$outboundTag]");
+  Future<bool> changeProxy(String groupTag, String outboundTag, {bool requireReport = false}) async {
+    loggy.debug("changing proxy");
     if (state.valueOrNull == null) return false;
     // Happify: the switch is sent at once; the tap's buzz does not hold it up
     unawaited(ref.read(hapticServiceProvider.notifier).lightImpact().catchError((_) {}));
@@ -342,21 +342,27 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
       } catch (_) {}
     }
 
-    final selected = await HappSwitchActivity.track(
-      () => happWithDeadline<bool>(
-        () => _select(groupTag, outboundTag),
-        deadline: happSelectDeadline,
-        fallback: false,
-        onTimeout: () => loggy.warning("selecting outbound timed out: [$groupTag] -> [$outboundTag]"),
-        onError: (e) => loggy.warning("error selecting outbound", e),
-      ),
-    );
-    // last tap wins: an older pick the core answered late is overridden by the newest one again
-    final again = _picks.finish(groupTag, gen, ok: selected);
-    if (again != null) unawaited(_select(groupTag, again).timeout(happSelectDeadline, onTimeout: () => false).catchError((_) => false));
-    if (!_picks.isLatest(groupTag, gen)) return selected;
+    final gate = ref.read(happSelectorProvider);
+    Future<bool> request() async {
+      if (!ref.read(serviceRunningProvider) || state.valueOrNull?.tag != groupTag) return false;
+      final ok = await _select(groupTag, outboundTag);
+      if (!ok || !requireReport) return ok;
+      // A successful RPC is not evidence that the stream has moved to this server.
+      bool reported() {
+        final group = state.valueOrNull;
+        return group?.tag == groupTag && group?.selected == outboundTag;
+      }
+      for (var i = 0; i < 20 && !reported(); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        if (!_picks.isLatest(groupTag, gen)) return false;
+      }
+      return reported();
+    }
+    final selected = await HappSwitchActivity.track(() => gate.manual(request));
+    _picks.finish(groupTag, gen, ok: selected);
+    if (!_picks.isLatest(groupTag, gen)) return false;
     if (!selected) {
-      failToast();
+      if (!requireReport) failToast();
       // Happify: the core may still take it after the deadline (see _checkLatePick)
       _latePick = (group: groupTag, tag: outboundTag, gen: gen, until: DateTime.now().add(const Duration(seconds: 20)));
       return false;
@@ -370,12 +376,7 @@ class ProxiesOverviewNotifier extends _$ProxiesOverviewNotifier with AppLogger {
       if (outbounds != null) {
         final row = outbounds.items.indexWhere((e) => e.tag == outboundTag);
         if (row != -1) _pinned = (tag: outboundTag, index: row);
-        final newselected = outbounds.items.where((e) => e.tag == outboundTag).firstOrNull;
-        if (newselected != null) {
-          newselected.isSelected = true;
-          outbounds.selected = newselected.tag;
-          state = AsyncValue.data(outbounds);
-        }
+        // Never write selected here. Only the core's stream can confirm a switch.
       }
     } catch (e) {
       loggy.warning("after selecting outbound", e);

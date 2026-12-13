@@ -7,11 +7,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:grpc/grpc.dart';
-import 'package:hiddify/features/happ/reliability/happ_core_log_tap.dart';
 import 'package:hiddify/core/directories/directories_provider.dart';
 import 'package:hiddify/core/logger/core_logger.dart';
 import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/features/connection/model/connection_failure.dart';
+import 'package:hiddify/features/happ/reliability/happ_core_log_tap.dart';
 import 'package:hiddify/features/log/model/log_level.dart' as config_log_level;
 import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/hiddifycore/core_interface/core_interface_wrapper_stub.dart'
@@ -180,7 +180,13 @@ class HiddifyCoreService with InfraLogger {
     return TaskEither(() async {
       // a speedometer test core must be gone before the tunnel starts (connect holds tests off
       // already; this covers any other caller)
-      if (!offlineTest.held) await offlineTest.cancelAndWait();
+      if (!offlineTest.held) {
+        try {
+          await offlineTest.cancelAndWait();
+        } on TimeoutException catch (e, st) {
+          return left(ConnectionFailure.unexpected(e, st));
+        }
+      }
       if (_testCoreLeft) {
         _testCoreLeft = false;
         try {
@@ -849,12 +855,12 @@ class HiddifyCoreService with InfraLogger {
 
   /// Tells the Android service a test core is running: a start of the VPN it makes by itself
   /// (untrusted Wi-Fi, boot) waits for the test to stop first.
-  Future<void> _setPingLock(bool on) async {
-    if (!Platform.isAndroid) return;
+  Future<bool> _setPingLock(bool on) async {
+    if (!Platform.isAndroid) return true;
     try {
-      await _pingLockChannel.invokeMethod<void>('happify_ping_lock', {'on': on});
-    } catch (e) {
-      loggy.debug("ping lock: $e");
+      return await _pingLockChannel.invokeMethod<bool>('happify_ping_lock', {'on': on}) ?? false;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -940,12 +946,14 @@ class HiddifyCoreService with InfraLogger {
       var started = false;
       var seenUp = false;
       var seenStopping = false;
+      var locked = false;
       final state = BehaviorSubject<CoreStates>();
       try {
         // only a fully stopped tunnel: the platform says so and its core port is closed
         if (_platformStatus is! CoreStopped || currentState is! CoreStopped) return null;
         if (await core.isActiveBg()) return null;
-        await _setPingLock(true);
+        locked = await _setPingLock(true);
+        if (!locked || _platformStatus is! CoreStopped || await core.isActiveBg()) return null;
         platformWatch = core.managedStatus?.listen((s) {
           if (s is! CoreStopped) offlineTest.cancel();
         });
@@ -1021,7 +1029,7 @@ class HiddifyCoreService with InfraLogger {
           }
         }
         await platformWatch?.cancel();
-        await _setPingLock(false);
+        if (locked) await _setPingLock(false);
       }
     });
   }

@@ -84,3 +84,15 @@ String happGroupNowLabel({
 
 /// After a speed test that worked: the server answers, so a failed ping («—») is tested again.
 bool happRepingAfterSpeed({required int bps, required int delay}) => bps > 0 && !happValidDelay(delay);
+
+List<String> happGoneTags(Iterable<String> pending, Iterable<String> current) {
+  final present = current.toSet();
+  return [for (final tag in pending) if (!present.contains(tag)) tag];
+}
+
+/// Check only one wave of stale rows on resume. Manual tests still cover the whole list.
+List<String> happResumePing(List<HappPingSample> items, DateTime now, {int offset = 0}) {
+  final stale = items.where((s) => s.visible && !s.isGroup &&
+      (s.testedAt == null || now.difference(s.testedAt!) >= const Duration(minutes: 5))).toList();
+  return [for (var i = 0; i < stale.length && i < happPingWaveSize; i++) stale[(offset + i) % stale.length].tag];
+}

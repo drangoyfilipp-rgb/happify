@@ -273,4 +273,3 @@ class _HappDiagnosticsPageState extends ConsumerState<HappDiagnosticsPage> {
     );
   }
 }
-

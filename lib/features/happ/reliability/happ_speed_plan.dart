@@ -64,7 +64,7 @@ const Duration happSpeedPollEvery = Duration(milliseconds: 150);
 /// How long a result is shown.
 const Duration happSpeedFresh = Duration(hours: 1);
 
-/// The saved results of a subscription ("happify_speed_<profile id>"): tag → (bytes/s, when).
+/// The saved results of a subscription ("happify_speed_`<profile id>`"): tag → (bytes/s, when).
 Map<String, ({int bps, DateTime at})> happReadSpeedCache(String? raw) {
   if (raw == null || raw.isEmpty) return const {};
   try {

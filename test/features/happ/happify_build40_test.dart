@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hiddify/features/happ/happ_switch_guard.dart';
 
@@ -13,22 +12,20 @@ void main() {
       );
     });
 
-    test('a call that never answers gives the fallback at the deadline', () {
-      fakeAsync((fa) {
-        bool? result;
-        var timedOut = false;
-        happWithDeadline<bool>(
-          () => Completer<bool>().future,
-          deadline: happSelectDeadline,
-          fallback: false,
-          onTimeout: () => timedOut = true,
-        ).then((v) => result = v);
-        fa.elapse(happSelectDeadline - const Duration(milliseconds: 1));
-        expect(result, isNull);
-        fa.elapse(const Duration(milliseconds: 2));
-        expect(result, isFalse);
-        expect(timedOut, isTrue);
-      });
+    testWidgets('a call that never answers gives the fallback at the deadline', (tester) async {
+      bool? result;
+      var timedOut = false;
+      happWithDeadline<bool>(
+        () => Completer<bool>().future,
+        deadline: happSelectDeadline,
+        fallback: false,
+        onTimeout: () => timedOut = true,
+      ).then((v) => result = v);
+      await tester.pump(happSelectDeadline - const Duration(milliseconds: 1));
+      expect(result, isNull);
+      await tester.pump(const Duration(milliseconds: 2));
+      expect(result, isFalse);
+      expect(timedOut, isTrue);
     });
 
     test('a throw gives the fallback, sync or async', () async {
@@ -110,28 +107,26 @@ void main() {
       expect(HappSwitchActivity.busy, isFalse);
     });
 
-    test('URL tests wait for a pick, at most the deadline', () {
-      fakeAsync((fa) {
-        final gate = Completer<void>();
-        HappSwitchActivity.track(() => gate.future);
-        bool? idle;
-        HappSwitchActivity.waitIdle(max: const Duration(seconds: 5)).then((v) => idle = v);
-        fa.elapse(const Duration(seconds: 1));
-        expect(idle, isNull);
-        gate.complete();
-        fa.flushMicrotasks();
-        expect(idle, isTrue);
+    testWidgets('URL tests wait for a pick, at most the deadline', (tester) async {
+      final gate = Completer<void>();
+      HappSwitchActivity.track(() => gate.future);
+      bool? idle;
+      HappSwitchActivity.waitIdle().then((v) => idle = v);
+      await tester.pump(const Duration(seconds: 1));
+      expect(idle, isNull);
+      gate.complete();
+      await tester.pump();
+      expect(idle, isTrue);
 
-        final stuck = Completer<void>();
-        HappSwitchActivity.track(() => stuck.future);
-        bool? idle2;
-        HappSwitchActivity.waitIdle(max: const Duration(seconds: 5)).then((v) => idle2 = v);
-        fa.elapse(const Duration(seconds: 5, milliseconds: 1));
-        expect(idle2, isFalse);
-        stuck.complete();
-        fa.flushMicrotasks();
-        expect(HappSwitchActivity.busy, isFalse);
-      });
+      final stuck = Completer<void>();
+      HappSwitchActivity.track(() => stuck.future);
+      bool? idle2;
+      HappSwitchActivity.waitIdle().then((v) => idle2 = v);
+      await tester.pump(const Duration(seconds: 5, milliseconds: 1));
+      expect(idle2, isFalse);
+      stuck.complete();
+      await tester.pump();
+      expect(HappSwitchActivity.busy, isFalse);
     });
   });
 
@@ -164,4 +159,30 @@ void main() {
       expect(l.isLatest('select', a), isTrue);
     });
   });
+  test('latest manual intent cancels queued and running automation', () async {
+    final gate = HappSelector();
+    final started = Completer<void>();
+    final answer = Completer<bool>();
+    final calls = <String>[];
+    final stale = gate.automatic(gate.revision, () => true, () {
+      calls.add('automatic');
+      started.complete();
+      return answer.future;
+    });
+    await started.future;
+    Future<bool> send(String name) async {
+      calls.add(name);
+      return true;
+    }
+    final queued = gate.automatic(gate.revision, () => true, () => send('queued'));
+    final first = gate.manual(() => send('first'));
+    final last = gate.manual(() => send('last'));
+    expect(await gate.automatic(gate.revision, () => true, () => send('busy')), isFalse);
+    expect(calls, ['automatic']);
+    answer.complete(true);
+    expect(await Future.wait([stale, queued, first, last]), [false, false, false, true]);
+    expect(calls, ['automatic', 'last']);
+    expect(gate.picking, isFalse);
+  });
+
 }

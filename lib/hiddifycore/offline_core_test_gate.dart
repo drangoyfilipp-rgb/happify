@@ -95,7 +95,7 @@ class OfflineCoreTestGate {
     if (running == null) return;
     final cancel = _cancel;
     if (cancel != null && !cancel.isCompleted) cancel.complete();
-    await running.timeout(timeout, onTimeout: () {});
+    await running.timeout(timeout);
   }
 
   /// Asks the test under way to stop without waiting.

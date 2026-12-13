@@ -116,7 +116,7 @@ abstract final class HappPlatform {
     final raw = await _call<Map<Object?, Object?>>('app_labels', {'packages': packages.toList()});
     return {
       for (final e in (raw ?? const {}).entries)
-        if (e.key is String && e.value is String) e.key as String: e.value as String,
+        if ((e.key, e.value) case (final String key, final String value)) key: value,
     };
   }
 

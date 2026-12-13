@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hiddify/core/app_info/app_info_provider.dart';
@@ -17,12 +16,13 @@ import 'package:hiddify/features/connection/model/connection_status.dart';
 import 'package:hiddify/features/connection/notifier/connection_notifier.dart';
 import 'package:hiddify/features/happ/happ_device.dart';
 import 'package:hiddify/features/happ/happify_lifecycle.dart';
-import 'package:hiddify/features/happ/happify_routing.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
-import 'package:hiddify/features/settings/data/config_option_repository.dart';
+import 'package:hiddify/features/happ/happify_routing.dart';
+import 'package:hiddify/features/happ/reliability/happ_check_log.dart';
 import 'package:hiddify/features/profile/data/profile_data_providers.dart';
 import 'package:hiddify/features/profile/model/profile_entity.dart';
 import 'package:hiddify/features/profile/notifier/profile_notifier.dart';
+import 'package:hiddify/features/settings/data/config_option_repository.dart';
 import 'package:hiddify/utils/utils.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -141,7 +141,7 @@ class LivePingSortTile extends ConsumerWidget {
         hr(
           context,
           'Во время проверки пинга серверы плавно встают по скорости: быстрые сверху, без ответа внизу. Выкл. — порядок из «Сортировки серверов» подписки',
-          'While the ping test runs the servers move by speed: fastest up, no answer at the bottom. Off — the subscription\'s own sorting',
+          "While the ping test runs the servers move by speed: fastest up, no answer at the bottom. Off — the subscription's own sorting",
         ),
       ),
       value: ref.watch(HappifyPrefs.livePingSort),
@@ -349,7 +349,7 @@ bool looksLikeSubscription(String text) {
         path.contains('config') ||
         path.contains('happ') ||
         path.contains('link') ||
-        RegExp(r'/[a-z0-9_-]{16,}').hasMatch(path);
+        RegExp('/[a-z0-9_-]{16,}').hasMatch(path);
   }
   return false;
 }
@@ -512,14 +512,12 @@ class HappKillSwitchTile extends ConsumerWidget {
               : state.alwaysOn
               ? hr(context, 'Постоянный VPN включён, блокировка выключена', 'Always-on is on, blocking is off')
               : hr(context, 'Выключен', 'Off');
-          return Text(
-            '$status\n' +
-                hr(
+          final help = hr(
                   context,
                   'Включается и выключается в настройках Android: выбери Happify, «Постоянная VPN» и «Блокировать соединения без VPN». Приложение само его менять не может',
                   'Turned on and off in Android settings: pick Happify, "Always-on VPN" and "Block connections without VPN". An app can\'t change it itself',
-                ),
           );
+          return Text('$status\n$help');
         },
       ),
       trailing: const Icon(Icons.open_in_new_rounded),
@@ -561,6 +559,7 @@ class HappKillSwitchTile extends ConsumerWidget {
         try {
           await _platform.invokeMethod<bool>('open_vpn_settings');
         } catch (_) {
+          if (!context.mounted) return;
           ref
               .read(inAppNotificationControllerProvider)
               .showErrorToast(hr(context, 'Не удалось открыть настройки', 'Could not open settings'));

@@ -1,11 +1,10 @@
-import 'package:flutter/animation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:hiddify/features/happ/happify_server_sort.dart';
 
 /// Build-114 (like Happ): a row of a list that slides to its new place when the list's order
-/// changes, instead of jumping there. Put it straight in the Column, keyed by the row's own stable
+/// changes, instead of jumping there. Put it in a Column or keyed sliver, with the row’s stable
 /// key, so the row keeps its state across the reorder.
 ///
 /// Cheap: nothing runs until the row's place in the column changes; then one short animation of
@@ -52,6 +51,7 @@ class RenderHappMove extends RenderProxyBox {
   RenderHappMove(this._controller);
 
   AnimationController _controller;
+  AnimationController get controller => _controller;
   set controller(AnimationController c) {
     if (identical(c, _controller)) return;
     _controller.removeListener(_tick);
@@ -89,7 +89,13 @@ class RenderHappMove extends RenderProxyBox {
   @override
   void paint(PaintingContext context, Offset offset) {
     final pd = parentData;
-    final y = pd is BoxParentData ? pd.offset.dy : null;
+    // SliverList automatically wraps its children with repaint/semantics proxies.
+    RenderObject? node = this;
+    while (node != null && node.parent is RenderProxyBox) {
+      node = node.parent;
+    }
+    final data = node?.parentData;
+    final y = data is SliverMultiBoxAdaptorParentData ? data.layoutOffset : (pd is BoxParentData ? pd.offset.dy : null);
     final last = _lastY;
     if (y != null && last != null && (y - last).abs() > 0.5) {
       // moved in its column: painted from where it was seen, sliding to the new place
@@ -119,6 +125,6 @@ class RenderHappMove extends RenderProxyBox {
   @override
   void applyPaintTransform(RenderBox child, Matrix4 transform) {
     final s = shift;
-    if (s.abs() >= 0.5) transform.translate(0.0, s);
+    if (s.abs() >= 0.5) transform.translateByDouble(0, s, 0, 1);
   }
 }

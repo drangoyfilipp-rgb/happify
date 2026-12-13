@@ -1,6 +1,7 @@
 package com.hiddify.hiddify.bg
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -31,7 +32,9 @@ object HappifyWifiWatcher {
     /** What Android reports for the networks there already are when the watch begins is not a change. */
     private const val SETTLE_MS = 5_000L
 
-    private var registered = false
+    private val scope = HappifyWatchScope()
+    // Android keeps weak references to preference listeners.
+    private var listener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private var registeredAt = 0L
     private var handled: Network? = null
     private val wifi = mutableSetOf<Network>()
@@ -41,25 +44,47 @@ object HappifyWifiWatcher {
     private fun settled() = SystemClock.elapsedRealtime() - registeredAt > SETTLE_MS
 
     fun register(context: Context) {
-        if (registered) return
-        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+        if (listener != null) return
+        val app = context.applicationContext
+        val prefs = app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+        val changes = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == KEY_ON) sync(app)
+        }
+        listener = changes
+        prefs.registerOnSharedPreferenceChangeListener(changes)
+        sync(app)
+    }
+
+    private fun sync(context: Context) {
+        runCatching { scope.update(enabled(context)) { ticket -> subscribe(context, ticket) } }
+            .onFailure { Log.w(TAG, "Network watcher unavailable") }
+    }
+
+    private fun subscribe(context: Context, ticket: Long): () -> Unit {
+        val cm = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
         val wifiRequest = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
         val wifiCallback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
-                    onWifi(context, network, caps)
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    main.post { if (scope.current(ticket)) onWifi(context, network, caps, ticket) }
+                }
 
-                override fun onLost(network: Network) = onWifiLost(context, network)
+                override fun onLost(network: Network) {
+                    main.post { if (scope.current(ticket)) onWifiLost(context, network, ticket) }
+                }
             }
         } else {
             object : ConnectivityManager.NetworkCallback() {
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
-                    onWifi(context, network, caps)
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    main.post { if (scope.current(ticket)) onWifi(context, network, caps, ticket) }
+                }
 
-                override fun onLost(network: Network) = onWifiLost(context, network)
+                override fun onLost(network: Network) {
+                    main.post { if (scope.current(ticket)) onWifiLost(context, network, ticket) }
+                }
             }
         }
         val cellularRequest = NetworkRequest.Builder()
@@ -68,21 +93,33 @@ object HappifyWifiWatcher {
             .build()
         val cellularCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                synchronized(this@HappifyWifiWatcher) { cellular.add(network) }
-                // a mobile network that comes up while no Wi-Fi is there
-                main.postDelayed({ maybeStartOnMobile(context) }, 1_500)
+                main.post {
+                    if (!scope.current(ticket)) return@post
+                    cellular.add(network)
+                    main.postDelayed({ if (scope.current(ticket)) maybeStartOnMobile(context, ticket) }, 1_500)
+                }
             }
 
             override fun onLost(network: Network) {
-                synchronized(this@HappifyWifiWatcher) { cellular.remove(network) }
+                main.post { if (scope.current(ticket)) cellular.remove(network) }
             }
         }
-        runCatching {
-            registeredAt = SystemClock.elapsedRealtime()
-            cm.registerNetworkCallback(wifiRequest, wifiCallback)
-            registered = true
+        registeredAt = SystemClock.elapsedRealtime()
+        cm.registerNetworkCallback(wifiRequest, wifiCallback)
+        try {
             cm.registerNetworkCallback(cellularRequest, cellularCallback)
-        }.onFailure { Log.w(TAG, "register failed", it) }
+        } catch (e: Exception) {
+            runCatching { cm.unregisterNetworkCallback(wifiCallback) }
+            throw e
+        }
+        return {
+            runCatching { cm.unregisterNetworkCallback(wifiCallback) }
+            runCatching { cm.unregisterNetworkCallback(cellularCallback) }
+            handled = null
+            wifi.clear()
+            cellular.clear()
+            synchronized(this) { names.clear() }
+        }
     }
 
     /** Last name the watcher's own callback (FLAG_INCLUDE_LOCATION_INFO) saw, per Wi-Fi network. */
@@ -181,7 +218,7 @@ object HappifyWifiWatcher {
         (context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE).getString(KEY_TRUSTED, "") ?: "")
             .split('\n').map { it.trim() }.filter { it.isNotEmpty() }
 
-    private fun onWifi(context: Context, network: Network, caps: NetworkCapabilities) {
+    private fun onWifi(context: Context, network: Network, caps: NetworkCapabilities, ticket: Long) {
         // the request excludes VPNs (NOT_VPN by default); never act on the tunnel itself
         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
         val seen = currentSsid(context, caps)
@@ -196,8 +233,9 @@ object HappifyWifiWatcher {
         val ssid = seen
         if (ssid != null && ssid in trusted(context)) {
             if (VPNService.current == null) return
-            Log.d(TAG, "trusted Wi-Fi $ssid: stopping the VPN")
+            Log.d(TAG, "trusted Wi-Fi: stopping the VPN")
             main.post {
+                if (!scope.current(ticket) || !enabled(context) || handled != network) return@post
                 runCatching {
                     // a stop by the network, not a failure: nothing brings it back until the network changes
                     Settings.startedByUser = false
@@ -206,11 +244,11 @@ object HappifyWifiWatcher {
             }
             return
         }
-        Log.d(TAG, "untrusted Wi-Fi ${ssid ?: "(name hidden)"}: starting the VPN")
-        start()
+        Log.d(TAG, "untrusted Wi-Fi: starting the VPN")
+        start(context, ticket)
     }
 
-    private fun onWifiLost(context: Context, network: Network) {
+    private fun onWifiLost(context: Context, network: Network, ticket: Long) {
         if (handled == network) handled = null
         val left = synchronized(this) {
             wifi.remove(network)
@@ -218,19 +256,20 @@ object HappifyWifiWatcher {
             wifi.isEmpty() && cellular.isNotEmpty()
         }
         // off the Wi-Fi onto mobile data
-        if (left) main.postDelayed({ maybeStartOnMobile(context) }, 1_500)
+        if (left) main.postDelayed({ if (scope.current(ticket)) maybeStartOnMobile(context, ticket) }, 1_500)
     }
 
-    private fun maybeStartOnMobile(context: Context) {
+    private fun maybeStartOnMobile(context: Context, ticket: Long) {
         val onMobileOnly = synchronized(this) { wifi.isEmpty() && cellular.isNotEmpty() }
         if (!onMobileOnly || !enabled(context) || !settled()) return
         Log.d(TAG, "mobile data: starting the VPN")
-        start()
+        start(context, ticket)
     }
 
-    private fun start() {
+    private fun start(context: Context, ticket: Long) {
         if (VPNService.current != null) return
         main.post {
+            if (!scope.current(ticket) || !enabled(context)) return@post
             runCatching {
                 if (VPNService.current != null) return@runCatching
                 Settings.startedByUser = true

@@ -113,4 +113,17 @@ void main() {
       expect(log, ['test core stopped', 'connect']);
     });
   });
+  test('a cleanup timeout is never permission to start a tunnel', () async {
+    final gate = OfflineCoreTestGate();
+    final released = Completer<void>();
+    final test = gate.run(() => released.future);
+    var starts = 0;
+    await expectLater(gate.exclusive(() async => ++starts, timeout: Duration.zero), throwsA(isA<TimeoutException>()));
+    expect(starts, 0);
+    expect(gate.busy, isTrue);
+    released.complete();
+    await test;
+    expect(await gate.exclusive(() async => ++starts), 1);
+  });
+
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 /// How long the core gets to take a server pick before the tap counts as failed.
 const happSelectDeadline = Duration(seconds: 5);
@@ -110,5 +111,42 @@ class HappPickLedger {
     }
     if (ok && latest.done && latest.ok) return latest.tag;
     return null;
+  }
+}
+
+/// Per application container. A manual intent supersedes older work immediately,
+/// not when its RPC completes. The core still receives only one command at a time.
+final happSelectorProvider = Provider((ref) => HappSelector());
+
+class HappSelector {
+  Future<void> _tail = Future<void>.value();
+  int _revision = 0;
+  int _pending = 0;
+  int get revision => _revision;
+  bool get picking => _pending > 0;
+
+  Future<bool> manual(Future<bool> Function() send) {
+    final ticket = ++_revision;
+    _pending++;
+    return _enqueue(() => ticket == _revision, send).whenComplete(() => _pending--);
+  }
+
+  Future<bool> automatic(int ticket, bool Function() valid, Future<bool> Function() send) {
+    if (picking || ticket != revision) return Future.value(false);
+    return _enqueue(() => !picking && ticket == revision && valid(), send);
+  }
+
+  Future<bool> _enqueue(bool Function() valid, Future<bool> Function() send) async {
+    final previous = _tail;
+    final release = Completer<void>();
+    _tail = release.future;
+    try {
+      await previous;
+      if (!valid()) return false;
+      final ok = await happWithDeadline(send, deadline: happSelectDeadline, fallback: false);
+      return ok && valid();
+    } finally {
+      release.complete();
+    }
   }
 }

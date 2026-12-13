@@ -32,7 +32,6 @@ class HappSwipeRow extends HookWidget {
     // -1: the trash shown (slid left), 1: the speedometer shown (slid right), 0: closed
     final slide = useAnimationController(
       lowerBound: -1,
-      upperBound: 1,
       duration: const Duration(milliseconds: 180),
     );
     useListenable(slide);

@@ -23,7 +23,7 @@ final happifyOfflineServersProvider = FutureProvider.family<List<({String tag, S
   return [for (final p in proxies) (tag: p.tag, type: p.type)];
 });
 
-/// A server the user tapped before connecting: '<profile id>\n<server tag>', used once.
+/// A server the user tapped before connecting: '`<profile id>`\n`<server tag>`', used once.
 const happifyPickNextKey = 'happify_pick_next';
 
 /// Happ-like: the active profile's servers right on the home screen, before and after connecting.
@@ -58,7 +58,6 @@ class HappifyHomeServers extends HookConsumerWidget {
         ?..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            duration: const Duration(seconds: 4),
             content: Text(hr(context, 'Сервер скрыт', 'Server hidden')),
             action: SnackBarAction(
               label: hr(context, 'Отменить', 'Undo'),

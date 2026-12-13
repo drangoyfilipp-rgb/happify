@@ -222,13 +222,21 @@ class UpdateProfileNotifier extends _$UpdateProfileNotifier with AppLogger {
                 // download only, and never waits on the tunnel
                 unawaited(() async {
                   try {
-                    final active = await ref.read(activeProfileProvider.future);
-                    if (active != null && active.id == profile.id) {
+                    if (ref.read(activeProfileProvider).valueOrNull?.id != profile.id) return;
+                    final after = await _readConfig(profile.id);
+                    final stored = (await _profilesRepo.getById(profile.id).run()).getOrElse((err) => throw err);
+                    final active = happReloadTarget(
+                      id: profile.id,
+                      stored: stored,
+                      activeId: ref.read(activeProfileProvider).valueOrNull?.id,
+                      current: run == _run && !cancelToken.isCancelled,
+                    );
+                    if (active != null) {
                       // Build-42: a reload drops every open connection; an update that changed
                       // nothing (the usual hourly one) leaves the tunnel alone
                       final changed = happSubUpdateNeedsReload(
                         before: configBefore,
-                        after: await _readConfig(profile.id),
+                        after: after,
                         overrideBefore: profile.profileOverride(),
                         overrideAfter: active.profileOverride(),
                       );
@@ -236,7 +244,7 @@ class UpdateProfileNotifier extends _$UpdateProfileNotifier with AppLogger {
                         loggy.info('the update changed nothing, no reconnect');
                         return;
                       }
-                      await ref.read(connectionNotifierProvider.notifier).reconnect(profile);
+                      await ref.read(connectionNotifierProvider.notifier).reconnect(active);
                     }
                   } catch (e) {
                     loggy.warning("reconnect after the update failed", e);

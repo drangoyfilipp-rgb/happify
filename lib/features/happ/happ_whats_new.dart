@@ -27,7 +27,7 @@ String happWhatsNewCacheKey(int build) => 'happify_whats_new_$build';
 /// A release body as plain text for the app: no HTML comments, no «## Что нового» heading (the
 /// sheet has its own title), no download section, bullets as «•», at most [max] characters.
 String happCleanNotes(String body, {int max = 4000}) {
-  var text = body.replaceAll(RegExp(r'<!--.*?-->', dotAll: true), '').replaceAll('\r\n', '\n');
+  var text = body.replaceAll(RegExp('<!--.*?-->', dotAll: true), '').replaceAll('\r\n', '\n');
   final lines = <String>[];
   for (final raw in text.split('\n')) {
     final line = raw.trimRight();
@@ -159,7 +159,7 @@ Future<void> happShowWhatsNewSheet(BuildContext context, {required int build, re
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                hr(sheet, 'Что нового в build-$build', 'What\'s new in build-$build'),
+                hr(sheet, 'Что нового в build-$build', "What's new in build-$build"),
                 style: Theme.of(sheet).textTheme.titleLarge,
               ),
               const SizedBox(height: 12),

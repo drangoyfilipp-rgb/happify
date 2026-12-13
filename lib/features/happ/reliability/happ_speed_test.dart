@@ -255,7 +255,7 @@ Future<void> _showResults(
                   onPressed: () => Navigator.of(sheet).pop(),
                   child: Text(
                     winner != null && winner == selected
-                        ? hr(sheet, 'Вы уже на нём', 'You\'re already on it')
+                        ? hr(sheet, 'Вы уже на нём', "You're already on it")
                         : hr(sheet, 'Закрыть', 'Close'),
                   ),
                 ),

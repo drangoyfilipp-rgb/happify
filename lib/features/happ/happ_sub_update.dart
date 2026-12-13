@@ -1,3 +1,5 @@
+import 'package:hiddify/features/profile/model/profile_entity.dart';
+
 // Build-42: the subscription auto-update, the rules without I/O (test/features/happ/happify_build42_test.dart).
 
 /// The longest a subscription download may take before it is called off (the old config stays).
@@ -41,3 +43,29 @@ bool happSubUpdateNeedsReload({
   }
   return false;
 }
+
+/// Only the newest download for the still-active subscription may reload the tunnel.
+RemoteProfileEntity? happReloadTarget({
+  required String id,
+  required ProfileEntity? stored,
+  required String? activeId,
+  required bool current,
+}) => current && activeId == id && stored is RemoteProfileEntity && stored.id == id && stored.active
+    ? stored : null;
+
+/// The explicit on-open rule and the scheduled interval share one download.
+bool happDueOnWake({
+  required bool active,
+  required bool updateOnOpen,
+  required bool saving,
+  required Duration? interval,
+  required DateTime lastUpdate,
+  required DateTime now,
+}) {
+  final threshold = saving ? const Duration(hours: 6) : const Duration(minutes: 10);
+  return (active && updateOnOpen && now.difference(lastUpdate) > threshold) ||
+      happProfileUpdateDue(interval: interval, lastUpdate: lastUpdate, now: now);
+}
+
+bool happCanAutoStart({required String initial, required String? active, required bool enabled, required bool disconnected}) =>
+    enabled && disconnected && active == initial;

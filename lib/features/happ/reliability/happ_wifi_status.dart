@@ -21,7 +21,8 @@ enum HappWifiStatus {
 /// The answer of `current_ssid` (HappifyWifiWatcher.state on Android): wifi, ssid, permission,
 /// location. An older or missing answer (no "wifi" key) counts the name as the only sign of Wi-Fi.
 ({HappWifiStatus status, String? ssid}) happWifiStatusOf(Map<Object?, Object?>? info) {
-  final ssid = info?['ssid'] is String && (info!['ssid'] as String).isNotEmpty ? info['ssid'] as String : null;
+  final raw = info?['ssid'];
+  final ssid = raw is String && raw.isNotEmpty ? raw : null;
   final permission = info?['permission'] == true;
   final location = info?['location'] != false;
   final onWifi = info?['wifi'] is bool ? info!['wifi'] == true : ssid != null;

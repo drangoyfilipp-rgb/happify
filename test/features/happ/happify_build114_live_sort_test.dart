@@ -94,4 +94,24 @@ void main() {
     expect(y('row 15'), closeTo(300 - 500, 0.5), reason: 'at its new place');
     expect(scroll.offset, 500, reason: 'the reorder never scrolls the page');
   });
+  testWidgets('keyed sliver rows preserve position in the first frame and settle at the new offset', (tester) async {
+    Widget view(List<String> tags) => MaterialApp(home: Scaffold(body: CustomScrollView(slivers: [
+      SliverList.builder(
+        itemCount: tags.length,
+        addRepaintBoundaries: false,
+        findChildIndexCallback: (key) => tags.indexOf((key as ValueKey<String>).value),
+        itemBuilder: (_, i) => HappMoveOnReorder(
+          key: ValueKey(tags[i]),
+          child: RepaintBoundary(child: SizedBox(height: 50, child: Text(tags[i]))),
+        ),
+      ),
+    ])));
+    await tester.pumpWidget(view(['a', 'b', 'c']));
+    final start = tester.getTopLeft(find.text('c')).dy;
+    await tester.pumpWidget(view(['c', 'b', 'a']));
+    expect(tester.getTopLeft(find.text('c')).dy, closeTo(start, .5));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('c')).dy, closeTo(start - 100, .5));
+  });
+
 }
