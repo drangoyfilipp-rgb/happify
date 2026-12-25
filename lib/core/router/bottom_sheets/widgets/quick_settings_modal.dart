@@ -57,6 +57,13 @@ class QuickSettingsModal extends HookConsumerWidget {
             const Divider(height: 2, thickness: 2),
             // Happify: the routing profile and "Keep VPN on" are a tap away, whatever the main screen does
             const HappifyRoutingQuickTile(),
+            // Happify: «Блокировать рекламу» a tap away too, to turn it off at once when a site breaks
+            SwitchListTile.adaptive(
+              secondary: const Icon(Icons.block_rounded),
+              title: Text(hr(context, 'Блокировать рекламу', 'Block ads')),
+              value: ref.watch(HappifyRoutingPrefs.blockAds),
+              onChanged: ref.read(HappifyRoutingPrefs.blockAds.notifier).update,
+            ),
             SwitchListTile.adaptive(
               secondary: const Icon(Icons.autorenew_rounded),
               title: Text(hr(context, 'Держать VPN включённым', 'Keep VPN on')),
