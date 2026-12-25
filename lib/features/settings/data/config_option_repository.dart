@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:fpdart/fpdart.dart';
 import 'package:hiddify/core/model/optional_range.dart';
 import 'package:hiddify/core/model/region.dart';
+import 'package:hiddify/core/preferences/preferences_provider.dart';
 import 'package:hiddify/core/utils/exception_handler.dart';
 import 'package:hiddify/core/utils/json_converters.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
@@ -32,17 +33,14 @@ abstract class ConfigOptions {
     mapTo: (value) => value.key,
   );
 
-  static final balancerStrategy = PreferencesNotifier.create<BalancerStrategy, String>(
-    "balancer-strategy",
-    BalancerStrategy.roundRobin,
-    mapFrom: (value) => BalancerStrategy.values.firstWhere((e) => e.key == value),
-    mapTo: (value) => value.key,
-  );
-
+  /// The auto mode ([DefaultProxy]); one choice for what used to be the default proxy and the
+  /// balancer strategy (hiddify-app #2522). Happify: spread (the balance group, sticky) unless
+  /// chosen; see [DefaultProxy.fromKey] for the old keys. The old "balancer-strategy" key is no
+  /// longer sent, so a saved round robin no longer applies.
   static final defaultProxy = PreferencesNotifier.create<DefaultProxy, String>(
     "default-proxy",
-    DefaultProxy.balance,
-    mapFrom: (value) => DefaultProxy.values.firstWhere((e) => e.key == value, orElse: () => DefaultProxy.balance),
+    DefaultProxy.happifyDefault,
+    mapFrom: DefaultProxy.fromKey,
     mapTo: (value) => value.key,
   );
 
@@ -187,6 +185,15 @@ abstract class ConfigOptions {
     mapFrom: const IntervalInSecondsConverter().fromJson,
     mapTo: const IntervalInSecondsConverter().toJson,
   );
+
+  /// How often the servers are tested: the user's choice, else the auto mode's default (a minute
+  /// for gaming, see [DefaultProxy.defaultCheckInterval]); from upstream hiddify-app 88102dd.
+  static final checkInterval = Provider<Duration>((ref) {
+    final chosen = ref.watch(urlTestInterval);
+    final mode = ref.watch(defaultProxy);
+    final isSet = ref.read(sharedPreferencesProvider).requireValue.containsKey("url-test-interval");
+    return isSet ? chosen : mode.defaultCheckInterval;
+  });
 
   /// How many megabytes an upload test sends through each proxy.
   static final uploadTestSize = PreferencesNotifier.create<int, int>("upload-test-size", 1);
@@ -485,7 +492,6 @@ abstract class ConfigOptions {
 
   static final Map<String, StateNotifierProvider<PreferencesNotifier, dynamic>> preferences = {
     "region": region,
-    "balancer-strategy": balancerStrategy,
     "default-proxy": defaultProxy,
     // "block-ads": blockAds,
     "use-xray-core-when-possible": useXrayCoreWhenPossible,
@@ -618,7 +624,6 @@ abstract class ConfigOptions {
     // final reg = ref.watch(Preferences.region.notifier).raw();
     return SingboxConfigOption(
       region: ref.watch(region).name,
-      balancerStrategy: ref.watch(balancerStrategy),
       defaultProxy: ref.watch(defaultProxy),
       // blockAds: ref.watch(blockAds),
       useXrayCoreWhenPossible: false, // the option is off and hidden; a stored true is ignored
@@ -645,7 +650,7 @@ abstract class ConfigOptions {
       mtu: ref.watch(mtu),
       strictRoute: ref.watch(strictRoute),
       connectionTestUrl: ref.watch(connectionTestUrl),
-      urlTestInterval: ref.watch(urlTestInterval),
+      urlTestInterval: ref.watch(checkInterval),
       enableClashApi: ref.watch(enableClashApi),
       clashApiPort: ref.watch(clashApiPort),
       webSecret: ref.watch(clashApiSecret),

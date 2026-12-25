@@ -173,7 +173,7 @@ class ConnectionHealthSheet extends HookConsumerWidget {
           },
           title: group ?? h.yourServer,
           detail: switch (pickState) {
-            HealthState.ok when group == balanceGroupTag => ref.watch(ConfigOptions.balancerStrategy).present(t),
+            HealthState.ok when group == balanceGroupTag => ref.watch(ConfigOptions.defaultProxy).balanceGroupMode.present(t),
             HealthState.ok => _serverDetail(health.server!),
             HealthState.failed when health.pick == HealthState.pending => '${health.server?.name ?? group ?? ''}  ·  ${noAnswer()}',
             HealthState.failed when group != null => h.notResponding,

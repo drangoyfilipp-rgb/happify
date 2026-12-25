@@ -818,6 +818,25 @@
           "selectProfile": "Select profile",
           "conduitPairingId": "Conduit pairing ID"
         }
+      },
+      "autoSelect": {
+        "title": "Auto select",
+        "lowest": "Fastest",
+        "lowestDescription": "The server with the lowest ping; moves to one that is clearly faster",
+        "stable": "Most stable",
+        "stableDescription": "Starts on a fast server and stays on it until it stops working",
+        "spread": "Spread",
+        "spreadDescription": "Spreads apps and sites over three good servers; each site keeps its own (sticky balance, the default)",
+        "firstAlive": "First working",
+        "firstAliveDescription": "The profile's first server that works, in the profile's order",
+        "gaming": "Gaming",
+        "gamingDescription": "Low and steady ping: servers are also tested for jitter, every minute",
+        "streaming": "Streaming",
+        "streamingDescription": "Fast and steady, rarely changes server: servers are also tested for jitter",
+        "speed": "Highest speed",
+        "speedDescription": "The server that downloads fastest, not the one with the lowest ping: after each test the fastest servers download 512 KB or more, one by one. Uses more data",
+        "balanceGroup": "Auto",
+        "spreadNow": "several servers"
       }
     }
   },

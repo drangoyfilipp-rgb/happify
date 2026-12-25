@@ -517,16 +517,9 @@ class _PinnedOptions extends ConsumerWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         _MenuOption(
-          title: routing.balancerStrategy.title,
-          selected: ref.watch(ConfigOptions.balancerStrategy),
-          choices: BalancerStrategy.values,
-          present: (value) => value.present(t),
-          onSelected: ref.read(ConfigOptions.balancerStrategy.notifier).update,
-          describe: (value) => value.describe(t),
-        ),
-        divider,
-        _MenuOption(
-          title: routing.defaultProxy.title,
+          // the auto select goal, one choice for the old balancer strategy and default proxy
+          // (hiddify-app #2522)
+          title: t.pages.settings.autoSelect.title,
           selected: ref.watch(ConfigOptions.defaultProxy),
           choices: DefaultProxy.values,
           present: (value) => value.present(t),

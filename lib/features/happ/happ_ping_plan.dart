@@ -1,3 +1,5 @@
+import 'package:hiddify/singbox/model/singbox_config_enum.dart';
+
 // Build-41: how the card's ping runs while connected, and how «Найти самый быстрый» picks its
 // servers. Pure, for the tests.
 //
@@ -77,6 +79,12 @@ String happGroupNowLabel({
   required bool ru,
 }) {
   final tag = selectedTag?.trim() ?? '';
+  // hiddify-core 6: a balance group that spreads (spread, "pool") names its strategy, not a server
+  if (spreadingStrategies.contains(tag)) {
+    return members > 0
+        ? (ru ? 'Сейчас: несколько серверов из $members' : 'Now: several of $members servers')
+        : (ru ? 'Сейчас: несколько серверов' : 'Now: several servers');
+  }
   if (tag.isNotEmpty && tag != groupTag) return ru ? 'Сейчас: ${display(tag)}' : 'Now: ${display(tag)}';
   if (members > 0) return ru ? 'Серверов: $members' : '$members servers';
   return ru ? 'Выбирает сервер…' : 'Picking a server…';
