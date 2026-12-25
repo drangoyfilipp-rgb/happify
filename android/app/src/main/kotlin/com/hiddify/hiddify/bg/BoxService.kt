@@ -25,18 +25,19 @@ import com.hiddify.hiddify.constant.Action
 import com.hiddify.hiddify.constant.Alert
 import com.hiddify.hiddify.constant.Status
 import com.hiddify.hiddify.utils.GrpcClientProvider
-import com.hiddify.core.mobile.SetupOptions
+import com.hiddify.hiddify.utils.coreSetupOptions
 
-import go.Seq
-import com.hiddify.core.libbox.Libbox
-import com.hiddify.core.mobile.Mobile
+import com.hiddify.core.redirectStderr
+import com.hiddify.core.close as coreClose
+import com.hiddify.core.setMemoryLimit as coreSetMemoryLimit
+import com.hiddify.core.setupWithPlatform
+import com.hiddify.core.start as coreStart
+import com.hiddify.core.stop as coreStop
+import com.hiddify.core.wake as coreWake
 
 
-import com.hiddify.core.libbox.CommandServer
-import com.hiddify.core.libbox.CommandServerHandler
-import com.hiddify.core.libbox.Notification
-import com.hiddify.core.libbox.PlatformInterface
-import com.hiddify.core.libbox.SystemProxyStatus
+import com.hiddify.core.Notification
+import com.hiddify.core.PlatformInterface
 import com.hiddify.hiddify.BuildConfig
 import com.hiddify.hiddify.MainActivity
 import com.hiddify.hiddify.constant.Bugs
@@ -91,7 +92,11 @@ class BoxService(
 //                it.fixAndroidStack = Bugs.fixAndroidStack
 //
 //            })
-            Libbox.redirectStderr(File(Settings.workingDir, "stderr.log").path)
+            // The app's UI sets these when it starts; a tile or a shortcut can start the service
+            // before that, on a fresh install, and the default "./" would make the core open its
+            // log on the read-only root of the process (upstream hiddify-app).
+            val logDir = if (Settings.workingDir == "./") workingDir.path else Settings.workingDir
+            redirectStderr(File(logDir, "stderr.log").path)
             initializeOnce = true
             return
         }
@@ -122,7 +127,6 @@ class BoxService(
     private val binder = ServiceBinder(status)
     private val notification = ServiceNotification(status, service)
 //    private var boxService: BoxService? = null
-    private var commandServer: CommandServer? = null
     private var receiverRegistered = false
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -146,7 +150,7 @@ class BoxService(
     private var activeProfileName = ""
 
     /// Mode last passed to Mobile.setup for the VPN gRPC server (2 mTLS / 4 insecure).
-    private var grpcSetupMode: Long = 4L
+    private var grpcSetupMode: Int = 4
 
     private suspend fun startService() {
         try {
@@ -179,27 +183,19 @@ class BoxService(
             }
 
             DefaultNetworkMonitor.start()
-            Libbox.setMemoryLimit(!Settings.disableMemoryLimit)
+            coreSetMemoryLimit(!Settings.disableMemoryLimit)
             activePlatformInterface = platformInterface
             // 2 = GRPC_BACKGROUND (mTLS), 4 = GRPC_BACKGROUND_INSECURE. Must match Mobile.close.
-            grpcSetupMode = if (GrpcClientProvider.usesMutualTls) 2L else 4L
+            grpcSetupMode = if (GrpcClientProvider.usesMutualTls) 2 else 4
             try {
-                Mobile.setup(
-                    SetupOptions().also {
-                        it.basePath = Settings.baseDir
-                        it.workingDir = Settings.workingDir
-                        it.tempDir = Settings.tempDir
-                        it.fixAndroidStack = com.hiddify.hiddify.bg.Bugs.fixAndroidStack
-                        it.mode = grpcSetupMode
-                        it.listen = "127.0.0.1:${Settings.grpcServiceModePort}"
-                        it.secret = ""
-                        it.debug = Settings.debugMode
-                    },
+                // hiddify-core 6 (sing-ffi bindings), as upstream hiddify-app 3ce3b70
+                setupWithPlatform(
+                    coreSetupOptions(grpcSetupMode, "127.0.0.1:${Settings.grpcServiceModePort}"),
                     platformInterface,
                 )
                 // the core trusts the client certificate stored in the base folder by itself
             } catch (e: Exception) {
-                Log.e(TAG, "Mobile.setup failed", e)
+                Log.e(TAG, "core setup failed", e)
                 stopAndAlert(Alert.CreateService, e.message ?: e.toString())
                 return
             }
@@ -208,7 +204,7 @@ class BoxService(
             if (Settings.startCoreAfterStartingService){
                 // the profile the user last connected to, not whatever the core last started (the
                 // speedometer may have tested another subscription since)
-                Mobile.start(Settings.activeConfigPath, "")
+                coreStart(Settings.activeConfigPath, "")
                 }
 //            if (delayStart) {
 //                delay(1000L)
@@ -253,20 +249,11 @@ class BoxService(
 //            }
 //            Seq.destroyRef(refnum)
 //        }
-        Mobile.stop()
+        coreStop()
 //        boxService = null
         
             startService()
         
-    }
-
-    fun getSystemProxyStatus(): SystemProxyStatus {
-        val status = SystemProxyStatus()
-        if (service is VPNService) {
-            status.available = service.systemProxyAvailable
-            status.enabled = service.systemProxyEnabled
-        }
-        return status
     }
 
     fun setSystemProxyEnabled(isEnabled: Boolean) {
@@ -279,7 +266,7 @@ class BoxService(
 //            boxService?.pause()
             //Mobile.pause()
         } else {
-            Mobile.wake()
+            coreWake()
 //            boxService?.wake()
         }
     }
@@ -325,8 +312,8 @@ class BoxService(
             // Closing stops the core, which can take seconds: never on the main thread, or the
             // app freezes while it disconnects.
             val closeStart = System.currentTimeMillis()
-            for (mode in linkedSetOf(grpcSetupMode, 2L, 4L)) {
-                Mobile.close(mode)
+            for (mode in linkedSetOf(grpcSetupMode, 2, 4)) {
+                coreClose(mode)
             }
             Log.i(TAG, "core closed in ${System.currentTimeMillis() - closeStart}ms")
             withContext(Dispatchers.Main) {

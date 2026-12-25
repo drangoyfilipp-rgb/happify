@@ -9,7 +9,6 @@ import android.net.ConnectivityManager
 import android.os.PowerManager
 import androidx.core.content.getSystemService
 import com.hiddify.hiddify.bg.AppChangeReceiver
-import go.Seq
 import com.hiddify.hiddify.Application as BoxApplication
 
 class Application : Application() {
@@ -21,8 +20,6 @@ class Application : Application() {
 
     override fun onCreate() {
         super.onCreate()
-
-        Seq.setContext(this)
 
         registerReceiver(AppChangeReceiver(), IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)

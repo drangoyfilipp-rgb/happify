@@ -26,7 +26,7 @@ import com.hiddify.hiddify.Settings
 import com.hiddify.hiddify.constant.Action
 import com.hiddify.hiddify.constant.ServiceMode
 import com.hiddify.hiddify.constant.Status
-import com.hiddify.core.libbox.Libbox
+import com.hiddify.core.formatBytes
 import com.hiddify.hiddify.utils.GrpcClientProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -327,8 +327,8 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
     private fun update(previous: SystemInfo?, info: SystemInfo, showSpeed: Boolean) {
         val outbound = info.current_outbound.ifBlank { service.getString(R.string.status_started) }
         val text = if (showSpeed && previous != null) {
-            val up = Libbox.formatBytes(info.uplink_total - previous.uplink_total)
-            val down = Libbox.formatBytes(info.downlink_total - previous.downlink_total)
+            val up = formatBytes(info.uplink_total - previous.uplink_total)
+            val down = formatBytes(info.downlink_total - previous.downlink_total)
             "$outbound  ·  ↑ $up/s  ↓ $down/s"
         } else {
             outbound

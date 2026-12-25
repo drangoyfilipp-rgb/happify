@@ -59,9 +59,6 @@ class MainActivity : FlutterFragmentActivity(), ServiceConnection.Callback {
             HappifyChannel.pendingAction = started
             intent?.removeExtra(HappifyChannel.EXTRA_ACTION)
         }
-//        flutterEngine.plugins.add(GroupsChannel(lifecycleScope))
-//        flutterEngine.plugins.add(ActiveGroupsChannel(lifecycleScope))
-//        flutterEngine.plugins.add(StatsChannel(lifecycleScope))
     }
 
     fun reconnect() {
