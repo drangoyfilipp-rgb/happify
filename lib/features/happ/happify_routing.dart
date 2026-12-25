@@ -252,9 +252,11 @@ Rule happBlockAdsRule() => BuiltinRule.blockAds.rule
   ..enabled = true;
 
 /// Every route rule Happify sends to the core, in the order they are checked (the first match wins):
+/// 0. «Защита (экспериментально)»: the app firewall [firewall] first, so a blocked app is blocked
+///    whatever else matches;
 /// 1. the Gemini mode's Google rules (see [happGeminiModeRules]);
-/// 2. the ad block (see [happBlockAdsRule]): ahead of the routing profile, so a profile's direct or
-///    proxy list never lets an ad domain through first;
+/// 2. the ad block (see [happBlockAdsRule]) and the tracker block [trackers]: ahead of the routing
+///    profile, so a profile's direct or proxy list never lets an ad or tracker domain through first;
 /// 3. the routing profile (RoscomVPN or another Happ one), which replaces the region rule;
 /// 4. the user's own rules (the built-in «Block ads» row left out while the ad block is on: it is
 ///    the same rule, already checked);
@@ -265,10 +267,14 @@ List<Rule> happComposeRouteRules({
   required List<Rule> preset,
   required List<Rule> own,
   Rule? diag,
+  Rule? firewall,
+  Rule? trackers,
 }) {
   final rules = [
+    ?firewall,
     if (geminiMode) ...happGeminiModeRules(),
     if (blockAds) happBlockAdsRule(),
+    ?trackers,
     ...preset,
     ...own.where((r) {
       final builtin = BuiltinRule.of(r);

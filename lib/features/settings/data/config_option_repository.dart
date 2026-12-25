@@ -10,6 +10,7 @@ import 'package:hiddify/core/utils/exception_handler.dart';
 import 'package:hiddify/core/utils/json_converters.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happify_protection.dart';
 import 'package:hiddify/features/happ/happify_routing.dart';
 import 'package:hiddify/features/happ/reliability/happ_diag_rule.dart';
 import 'package:hiddify/features/log/model/log_level.dart';
@@ -728,6 +729,12 @@ abstract class ConfigOptions {
                   // «Диагностика»: a rule that matches no app, last, only so the core looks up which
                   // app each connection is from; it sends nothing anywhere else
                   diag: ref.watch(happDiagAppsRuleProvider) ? happDiagAppsRule() : null,
+                  // «Защита (экспериментально)»: off unless turned on in the settings
+                  firewall: happFirewallRule(
+                    enabled: ref.watch(HappProtectionPrefs.firewall),
+                    apps: happFirewallList(ref.watch(HappProtectionPrefs.firewallApps)),
+                  ),
+                  trackers: happTrackersRule(enabled: ref.watch(HappProtectionPrefs.blockTrackers)),
                 ),
               ).toProto3Json()!
               as Map<String, dynamic>,

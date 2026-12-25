@@ -5,6 +5,7 @@ import 'package:hiddify/core/localization/translations.dart';
 import 'package:hiddify/core/router/dialog/dialog_notifier.dart';
 import 'package:hiddify/core/router/go_router/helper/active_breakpoint_notifier.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
+import 'package:hiddify/features/happ/happify_protection.dart';
 import 'package:hiddify/features/happ/happify_tiles.dart';
 import 'package:hiddify/features/happ/happify_ui_layout.dart';
 import 'package:hiddify/features/happ/reliability/happ_reliability_settings.dart';
@@ -165,6 +166,9 @@ class SettingsPage extends HookConsumerWidget {
           // «Надёжность»: switching on failure, auto-connect, kill switch, bypass, diagnostics,
           // notifications. The server sort moved to each subscription's «Изменить»
           const HappReliabilitySection(),
+          // «Защита · Экспериментально»: app firewall, tracker block, traffic by app; all off by
+          // default, only here (not on the home screen or in the quick settings)
+          if (PlatformUtils.isAndroid) ...[const Divider(), const HappProtectionSection()],
           const Divider(),
           if (expert && (ref.watch(hasAnyProfileProvider).value ?? false))
             SettingsSection(
