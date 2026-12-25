@@ -6,6 +6,7 @@ import 'package:hiddify/core/notification/in_app_notification_controller.dart';
 import 'package:hiddify/core/utils/preferences_utils.dart';
 import 'package:hiddify/features/happ/happify_prefs.dart';
 import 'package:hiddify/features/profile/notifier/active_profile_notifier.dart';
+import 'package:hiddify/features/route_rules/notifier/rules_notifier.dart';
 import 'package:hiddify/hiddifycore/generated/v2/config/route_rule.pb.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
@@ -50,6 +51,12 @@ abstract class HappifyRoutingPrefs {
     mapFrom: (v) => HappifyRouting.values.firstWhere((e) => e.name == v, orElse: () => HappifyRouting.roscomvpn),
     mapTo: (v) => v.name,
   );
+
+  /// «Блокировать рекламу»: on by default. Ads, trackers, malware and phishing sites are refused by
+  /// the routing (and their DNS names answered REFUSED by the core), before anything reaches the
+  /// tunnel; with or without a routing profile. RoscomVPN's own «category-ads» list holds only a
+  /// couple of domains, so this is the real ad block.
+  static final blockAds = PreferencesNotifier.create<bool, bool>("happify_block_ads", true);
 
   /// RoscomVPN blocks torrents; on, torrent traffic goes through like the rest.
   static final allowTorrents = PreferencesNotifier.create<bool, bool>("happify_routing_allow_torrents", false);
@@ -235,6 +242,47 @@ List<Rule> happGeminiModeRules() => [
     domainSuffixes: happGoogleDomains,
   ),
 ];
+
+/// «Блокировать рекламу»: the same rule as Hiddify's built-in «Block ads» (hiddify-geo's
+/// category-ads-all, malware, phishing and cryptominers lists), named apart so it never clashes
+/// with the built-in row of the user's own rules. Same rule-set URLs, so the core downloads each
+/// list once even when both are on.
+Rule happBlockAdsRule() => BuiltinRule.blockAds.rule
+  ..name = 'happify:block-ads'
+  ..enabled = true;
+
+/// Every route rule Happify sends to the core, in the order they are checked (the first match wins):
+/// 1. the Gemini mode's Google rules (see [happGeminiModeRules]);
+/// 2. the ad block (see [happBlockAdsRule]): ahead of the routing profile, so a profile's direct or
+///    proxy list never lets an ad domain through first;
+/// 3. the routing profile (RoscomVPN or another Happ one), which replaces the region rule;
+/// 4. the user's own rules (the built-in «Block ads» row left out while the ad block is on: it is
+///    the same rule, already checked);
+/// 5. the «Диагностика» rule, last.
+List<Rule> happComposeRouteRules({
+  required bool geminiMode,
+  required bool blockAds,
+  required List<Rule> preset,
+  required List<Rule> own,
+  Rule? diag,
+}) {
+  final rules = [
+    if (geminiMode) ...happGeminiModeRules(),
+    if (blockAds) happBlockAdsRule(),
+    ...preset,
+    ...own.where((r) {
+      final builtin = BuiltinRule.of(r);
+      if (preset.isNotEmpty && builtin == BuiltinRule.bypassRegion) return false;
+      if (blockAds && builtin == BuiltinRule.blockAds) return false;
+      return true;
+    }),
+    if (diag != null) diag,
+  ];
+  for (var i = 0; i < rules.length; i++) {
+    rules[i] = rules[i].deepCopy()..listOrder = i;
+  }
+  return rules;
+}
 
 /// The rules of a Happ profile, in its RouteOrder. Domain and IP lists are separate rules, so a rule set
 /// never has to match together with a domain list.
@@ -436,6 +484,19 @@ class HappifyRoutingSection extends ConsumerWidget {
             ),
             style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
           ),
+        ),
+        SwitchListTile.adaptive(
+          secondary: const Icon(Icons.block_rounded),
+          title: Text(hr(context, 'Блокировать рекламу', 'Block ads')),
+          subtitle: Text(
+            hr(
+              context,
+              'Реклама, трекеры, вредоносные и фишинговые сайты отсекаются ещё до VPN, прямо в телефоне. Работает с любым профилем маршрутизации. Выключи, если какой-то сайт сломался',
+              'Ads, trackers, malware and phishing sites are cut off before the VPN, on the phone itself. Works with any routing profile. Turn off if a site breaks',
+            ),
+          ),
+          value: ref.watch(HappifyRoutingPrefs.blockAds),
+          onChanged: ref.read(HappifyRoutingPrefs.blockAds.notifier).update,
         ),
         RadioGroup<HappifyRouting>(
           groupValue: preset,

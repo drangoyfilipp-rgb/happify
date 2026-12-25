@@ -710,25 +710,22 @@ abstract class ConfigOptions {
         ),
         profile: SingboxUnblockerProfileOption(id: ref.watch(unblockerProfileId)),
       ),
-      // Happify: a routing profile (RoscomVPN or another Happ one) goes before the user's rules, and
-      // replaces the region rule, which would send the profile's proxied sites direct
-      routeRule: () {
-        final preset = ref.watch(happifyRoutingRulesProvider);
-        final own = ref.watch(rulesNotifierProvider);
-        final rules = [
-          // build-113: the Gemini mode's Google rules go first (see happGeminiModeRules)
-          if (geminiMode) ...happGeminiModeRules(),
-          ...preset,
-          ...own.where((r) => preset.isEmpty || BuiltinRule.of(r) != BuiltinRule.bypassRegion),
-          // «Диагностика»: a rule that matches no app, last, only so the core looks up which app
-          // each connection is from; it sends nothing anywhere else
-          if (ref.watch(happDiagAppsRuleProvider)) happDiagAppsRule(),
-        ];
-        for (var i = 0; i < rules.length; i++) {
-          rules[i] = rules[i].deepCopy()..listOrder = i;
-        }
-        return RouteRule(rules: rules).toProto3Json()! as Map<String, dynamic>;
-      }(),
+      // Happify: the ad block and a routing profile (RoscomVPN or another Happ one) go before the
+      // user's rules; the profile replaces the region rule, which would send its proxied sites
+      // direct. The order is happComposeRouteRules's
+      routeRule:
+          RouteRule(
+                rules: happComposeRouteRules(
+                  geminiMode: geminiMode,
+                  blockAds: ref.watch(HappifyRoutingPrefs.blockAds),
+                  preset: ref.watch(happifyRoutingRulesProvider),
+                  own: ref.watch(rulesNotifierProvider),
+                  // «Диагностика»: a rule that matches no app, last, only so the core looks up which
+                  // app each connection is from; it sends nothing anywhere else
+                  diag: ref.watch(happDiagAppsRuleProvider) ? happDiagAppsRule() : null,
+                ),
+              ).toProto3Json()!
+              as Map<String, dynamic>,
     );
   });
 }
